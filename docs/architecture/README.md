@@ -55,3 +55,5 @@ filenames or existing docs alone.
 - **Repository state:** not a Git repository — no history, no branches, no CI.
 
 Maintained by: see [10_DEVELOPER_GUIDE.md](10_DEVELOPER_GUIDE.md) for conventions before editing.
+
+## bug exit and solved 
