@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { COLORS, GAME, MAP_BLOCKS, mulberry32, type MapBlock } from "./config";
+import { SPAWN_CLEARANCE } from "./systems/aim";
 
 export interface Obstacle {
   minX: number; maxX: number; minZ: number; maxZ: number; h: number;
@@ -12,7 +13,8 @@ const tmpColor = new THREE.Color();
 export class World {
   readonly obstacles: Obstacle[] = [];
   readonly collisionMeshes: THREE.Mesh[] = [];
-  readonly playerSpawn = new THREE.Vector3(0, GAME.PLAYER_HEIGHT, 13.5);
+  /** Player feet position at spawn (the physics body translation is the feet; the eye is PLAYER_EYE_HEIGHT above). */
+  readonly playerSpawn = new THREE.Vector3(0, SPAWN_CLEARANCE, 13.5);
   readonly dust: THREE.Points;
   private readonly dustPositions: Float32Array;
   private readonly rng = mulberry32(90210);

@@ -17,8 +17,11 @@
   → freeze (3s) → active (75s).
 - Defenders are **bots** (`src/game/ai/bot.ts`) — count grows per round (`min(2 + round*2, 7)`,
   `boot.ts:spawnBotsForRound`), difficulty escalates easy → hard by round 3.
-- Player movement is physics-driven (Rapier capsule, `src/game/systems/collision.ts`);
-  map collision additionally uses custom circle-vs-AABB sliding (`src/game/world.ts:moveCircle`).
+- Player movement is physics-driven: a Rapier capsule (`src/game/systems/collision.ts`) that
+  stands on floor and wall colliders built from the map (fixed in BUG-002 and BUG-011, covered
+  by `collision.test.ts`; `npm run verify` also asserts the player stays above the floor).
+- Bots slide along walls with `world.moveCircle` and only see or shoot the player through
+  `world.lineOfSight` (fixed in BUG-014, covered by `ai/bot.test.ts`).
 - Weapons: pistol SP-9 (owned), rifle AR-4, sniper LR-8 purchasable; armor purchasable.
   Full roster incl. SMG/shotgun/knife defined in `config.ts:WEAPONS` but not purchasable in
   the buy UI (`Home.tsx` only renders rifle/sniper/armor cards).
@@ -37,9 +40,9 @@
 - Verified gaps (details in 02/07): no round-time expiry handling, no next-round progression,
   no `match_over` emission, no bomb mechanics server-side.
 
-### 2.3 Legacy/parallel systems (both live in the client)
-- `EnemyManager` (`src/game/enemies.ts`) — an older enemy system; still instantiated by
-  `boot.ts` and shootable, but **bots** are the actual round opponents. Two enemy systems coexist.
+### 2.3 Legacy systems
+- The old `EnemyManager` (`src/game/enemies.ts`) and the unused `state.ts` / `types.ts`
+  scaffolds were removed (BUG-035). **Bots** (`ai/bot.ts`) are the only opponent system.
 
 ## 3. Entry Point Chain (single, verified)
 
@@ -59,10 +62,10 @@ deliberate template contract (`info.md`).
 |---|---|---|---|
 | F1 | WASD/arrows movement, mouse look, LMB fire, RMB aim, R reload, 1/2 weapon switch, Shift sprint, Space/Esc/P flow | ✅ Done | `src/game/input.ts`, `src/game/boot.ts:handleActions` |
 | F2 | 3 escalating rounds vs bots | ✅ Done | `boot.ts:spawnBotsForRound`, `systems/round.ts` |
-| F3 | 3 enemy archetypes with distinct behavior | ✅ Done (bots) | `ai/bot.ts` roles entry/support/defense; legacy `enemies.ts` archetypes also present |
+| F3 | 3 enemy archetypes with distinct behavior | ✅ Done (bots) | `ai/bot.ts` roles entry/support/defense |
 | F4 | Ballistics: spread, movement penalty, recoil, ADS scope, reload, headshots | ✅ Done | `boot.ts:fire()`, `config.ts:WEAPONS` |
 | F5 | Round economy + purchases (rifle, sniper, armor) | ✅ Done | `boot.ts:buy()`, `systems/economy.ts`, `systems/weapons.ts` |
-| F6 | Wall collision + LOS for AI | ✅ Done | `world.ts:moveCircle/lineOfSight`, `ai/bot.ts` |
+| F6 | Wall collision + LOS for AI | ✅ Done (since BUG-014) | `world.ts:moveCircle/lineOfSight` called from `ai/bot.ts`; covered by `ai/bot.test.ts` |
 | F7 | Muzzle/impact FX, tracers, generated audio | ✅ Done | `effects.ts`, `audio.ts` |
 | F8 | Pause / victory / defeat / full restart | ✅ Done | `boot.ts:setMode/pause/resume/endMatch`, DOM screens in `Home.tsx` |
 | F9 | Multiplayer rooms/match/combat | 🟡 Partial | Server core works (unit-tested over real sockets), client UI for lobby is absent — joining is URL-parameter driven only; no lobby screen exists |
@@ -92,13 +95,13 @@ deliberate template contract (`info.md`).
 | Vite | 7.x | dev server + bundler | fast HMR; custom `gameBuildOutput` plugin verifies build output (`scripts/build-output.ts`) |
 | React 19 + react-router 7 | — | DOM shell only | template parity (`info.md`); no game state in React |
 | Three.js | 0.180 | rendering | procedural map, shadowed lighting, GLB weapon models, Raycaster hit detection |
-| @dimforge/rapier3d-compat | 0.17.3 | player capsule physics, raycasts | WASM physics; compat build loads `public/rapier_wasm3d_bg.wasm` |
+| @dimforge/rapier3d-compat | 0.17.3 | player capsule physics, raycasts | WASM physics; the compat build embeds its WASM, loaded as the lazy `rapier` chunk |
 | Socket.IO | 4.8 | multiplayer transport | rooms, reconnect semantics, single `message` channel |
 | Vitest | 3.x | unit + server-integration tests | node environment, `src/**/*.test.ts` |
 | Playwright | 1.56 | e2e + smoke self-check | `tests/multiplayer.e2e.ts`, `scripts/verify-game.mjs` |
 | tsx | 4.x | run TS server in dev | `npm run dev:server` |
 | concurrently | 9.x | run client+server | `npm run dev:all` |
-| phaser, lucide-react, gltf-transform, meshoptimizer, sharp | preinstalled | **phaser/lucide-react unused** (verified: no imports); gltf-transform/meshoptimizer/sharp were asset pipeline tools | leftover template deps |
+| gltf-transform, meshoptimizer, sharp | preinstalled | asset pipeline tools (phaser and lucide-react were unused and have been removed) | leftover template deps |
 
 ## 7. Out Of Scope / Not In The Product
 

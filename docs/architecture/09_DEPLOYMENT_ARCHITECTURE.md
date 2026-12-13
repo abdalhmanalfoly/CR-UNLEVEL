@@ -28,10 +28,21 @@ Facts to respect (from `info.md` + `scripts/build-output.ts`):
 - Run builds sequentially; the plugin verifies files visible at build completion (not an
   atomic publish).
 - The >500 kB chunk warning for a Three.js bundle is expected, not a failure.
-- `npm run check` type-checks **client code only** (`tsconfig.json` references
-  `tsconfig.app.json` [include: src] + `tsconfig.node.json`). `server/index.ts` is not in
-  either include-set, and `tsconfig.server.json` is not referenced by the solution file —
-  the server is only type-checked implicitly when tsx/vitest imports it. (Audit MED-5.)
+- `npm run check` type-checks everything: `tsconfig.json` references `tsconfig.app.json`
+  (client, `src/`), `tsconfig.node.json` (Vite/Vitest config and `scripts/`),
+  `tsconfig.server.json` (`server/` plus what it imports from `src/`) and `tsconfig.e2e.json`
+  (Playwright tests and config).
+- `npm run build:server` bundles the server with esbuild into `dist/server/index.js`
+  (npm packages stay external), and `npm run start:server` runs it with plain `node`.
+- Operations (BUG-040): `GET /healthz` returns `200 {"status":"ok"}` for load balancers;
+  `SIGTERM`/`SIGINT` tell players the server is closing, stop the game loop, close sockets and
+  exit with code 0 (forced after 5 s). Players get a single-use `reconnectToken` in
+  `room_created`/`room_joined`; after Socket.IO reconnects, the client sends `rejoin_room` and
+  takes back its seat (same id, team, score) for as long as the server keeps it
+  (`SANDLINE_DISCONNECTED_TTL_MS`, default 60 s).
+- Still open: rooms live in one process's memory (lost on restart, no horizontal scaling) and
+  players have no accounts. Both need a product decision (a store such as Redis, an auth
+  provider) before they can be built.
 
 ## 3. Runtime Topology (production, target minimal)
 
@@ -57,8 +68,8 @@ flowchart TB
 | Variable | Consumer | Default | Notes |
 |---|---|---|---|
 | `PORT` | `server/index.ts` | `3001` | also settable by vitest/playwright to isolated ports |
-| `CLIENT_ORIGIN` | `server/index.ts` CORS | `*` | restrict in prod (08 §6) |
-| Client server URL | `Home.tsx` `?server=` param | `http://localhost:31337` | ⚠ mismatches server default (HIGH-4) |
+| `CLIENT_ORIGIN` | `server/index.ts` CORS (comma-separated list) | `http://localhost:3000,http://127.0.0.1:3000` | set to the real site origin in prod |
+| Client server URL | `Home.tsx` `?server=` param, else `VITE_MP_SERVER_URL` | page host on port `3001` | matches the server default |
 | Node version | Vite 7 requirement | ≥ 20.19 (or 22.12+) | audit env had 20.16 → warning observed |
 
 No `.env` files exist; nothing reads dotenv. Keep it that way until a second config knob

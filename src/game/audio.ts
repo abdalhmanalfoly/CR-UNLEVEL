@@ -25,6 +25,8 @@ export class AudioSystem {
   }
   dispose(): void {
     if (this.disposed) return; this.disposed = true; this.detachUnlock(); this.stopMusic();
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
     this.master?.disconnect(); this.master = null;
     const ctx = this.ctx; this.ctx = null;
     if (ctx && ctx.state !== "closed") void ctx.close();
@@ -75,7 +77,13 @@ export class AudioSystem {
   shot(sniper = false): void { this.noise(sniper ? 0.34 : 0.13, sniper ? 0.55 : 0.32, sniper ? 1500 : 2200); this.tone("square", sniper ? 105 : 145, 45, sniper ? 0.24 : 0.09, 0.22); }
   enemyShot(): void { this.noise(0.08, 0.10, 1200); }
   dry(): void { this.tone("square", 170, 120, 0.035, 0.10); }
-  reload(): void { this.noise(0.045, 0.09, 3500); setTimeout(() => this.tone("triangle", 250, 180, 0.06, 0.08), 180); }
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  /** A delayed sound that dispose() cancels. */
+  private later(ms: number, play: () => void): void {
+    const timer = setTimeout(() => { this.timers.delete(timer); play(); }, ms);
+    this.timers.add(timer);
+  }
+  reload(): void { this.noise(0.045, 0.09, 3500); this.later(180, () => this.tone("triangle", 250, 180, 0.06, 0.08)); }
   hurt(): void { this.noise(0.12, 0.16, 500); }
   step(): void { this.noise(0.045, 0.045, 380); }
   startMusic(): void {

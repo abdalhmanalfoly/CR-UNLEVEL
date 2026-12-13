@@ -42,6 +42,13 @@ export interface C2SJoinRoom {
   playerName: string;
 }
 
+/** Sent after an automatic reconnect to take back a seat in a match (BUG-040). */
+export interface C2SRejoinRoom {
+  type: "rejoin_room";
+  roomCode: string;
+  reconnectToken: string;
+}
+
 export interface C2SLeaveRoom {
   type: "leave_room";
 }
@@ -94,6 +101,8 @@ export interface S2CRoomCreated {
   playerId: string;
   playerName: string;
   team: TeamId;
+  /** Secret that lets this player take back their seat after a dropped connection. */
+  reconnectToken: string;
 }
 
 export interface S2CRoomJoined {
@@ -105,6 +114,10 @@ export interface S2CRoomJoined {
   team: TeamId;
   players: S2CPlayerInfo[];
   hostId: string;
+  /** Secret that lets this player take back their seat after a dropped connection. */
+  reconnectToken: string;
+  /** True when this answers a rejoin_room after a reconnect. */
+  rejoined?: boolean;
 }
 
 export interface S2CError {
@@ -132,6 +145,15 @@ export interface S2CPlayerUpdated {
   playerId: string;
   updates: Partial<S2CPlayerInfo>;
 }
+
+/** Transforms of every player that moved since the last server tick, sent once per tick per room. */
+export interface S2CPlayerSnapshot {
+  type: "player_snapshot";
+  players: Array<{ playerId: string; position: { x: number; y: number; z: number }; rotation: number }>;
+}
+
+/** How often clients send continuous input and the server sends snapshots (Hz). */
+export const NET_TICK_RATE = 30;
 
 export interface S2CHostChanged {
   type: "host_changed";
@@ -227,6 +249,17 @@ export interface S2CMatchOver {
   teamScores: { attackers: number; defenders: number };
 }
 
+/** A chat line relayed by the server to everyone in the room. */
+export interface S2CChat {
+  type: "chat";
+  playerId: string;
+  playerName: string;
+  message: string;
+}
+
+/** Longest chat message the server relays (characters). */
+export const MAX_CHAT_LENGTH = 200;
+
 export interface S2CConnectionStatus {
   type: "connection_status";
   connected: boolean;
@@ -246,16 +279,20 @@ export type S2CPlayerInfo = {
   rotation: number;
 };
 
+/**
+ * Public room summary. The room code (the invite secret) and the host's socket id are only
+ * sent to players inside the room, never in the server-wide room_list broadcast.
+ */
 export type S2CRoomInfo = {
-  roomCode: string;
+  roomCode?: string;
   roomName: string;
   playerCount: number;
   maxPlayers: number;
   status: "waiting" | "starting" | "in_progress" | "finished";
-  hostId: string;
+  hostId?: string;
 };
 
-export type NetworkMessage = C2SCreateRoom | C2SJoinRoom | C2SLeaveRoom |
+export type NetworkMessage = C2SCreateRoom | C2SJoinRoom | C2SRejoinRoom | C2SLeaveRoom |
   C2SSetReady | C2SSetTeam | C2SStartMatch | C2SPlayerInput |
   C2SPurchase | C2SChat |
   S2CRoomCreated | S2CRoomJoined | S2CError | S2CPlayerList |
@@ -263,4 +300,4 @@ export type NetworkMessage = C2SCreateRoom | C2SJoinRoom | C2SLeaveRoom |
   S2CRoomClosed | S2CRoomList | S2CMatchStart | S2CRoundState |
   S2CPlayerSpawned | S2CPlayerDied | S2CPlayerRespawned |
   S2CShootValidated | S2CReloaded | S2CWeaponSwitched |
-  S2CScoreUpdate | S2CMatchOver | S2CConnectionStatus;
+  S2CScoreUpdate | S2CMatchOver | S2CChat | S2CPlayerSnapshot | S2CConnectionStatus;

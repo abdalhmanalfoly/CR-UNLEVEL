@@ -73,6 +73,14 @@ class TestClient {
     });
   }
 
+  /** Waits for a round_state broadcast with the given state, skipping earlier states. */
+  async waitForRoundState(state: string): Promise<any> {
+    for (;;) {
+      const msg = await this.waitFor("round_state");
+      if (msg.state === state) return msg;
+    }
+  }
+
   waitForRoster(size: number): Promise<any> {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -163,6 +171,12 @@ describe("SANDLINE multiplayer combat, respawn and weapons", () => {
 
   beforeAll(async () => {
     process.env.PORT = String(port);
+    // Short round phases so the tests can reach live combat quickly.
+    process.env.SANDLINE_BUY_SECONDS = "1.5";
+    // Enough money to buy the rifle and the sniper in the same buy phase.
+    process.env.SANDLINE_START_CREDITS = "10000";
+    process.env.SANDLINE_FREEZE_SECONDS = "0.2";
+    process.env.SANDLINE_ROUND_END_SECONDS = "0.5";
     serverRef = await import("../../../server/index.ts");
     await new Promise((r) => setTimeout(r, 250));
     a = new TestClient(`http://localhost:${port}`);
@@ -178,43 +192,56 @@ describe("SANDLINE multiplayer combat, respawn and weapons", () => {
     await new Promise((r) => setTimeout(r, 250));
   });
 
-  it("weapon switching: invalid id is ignored, valid switches broadcast to both clients", async () => {
+  it("weapon switching: only owned weapons can be equipped, purchases are validated, switches broadcast to both clients", async () => {
     await startMatchInRoom("Weapon Room", "Alpha", "Beta");
 
-    // Invalid weapon id must produce no weapon_switched event.
+    // Invalid or unowned weapon ids must produce no weapon_switched event.
     a.emit({ type: "player_input", moveX: 0, moveZ: 0, yaw: 0, pitch: 0, fire: false, aim: false, reload: false, switchWeapon: "nonexistent", jump: false, timestamp: Date.now() });
-    await a.expectNo("weapon_switched", 800);
-    await b.expectNo("weapon_switched", 800);
+    a.emit({ type: "player_input", moveX: 0, moveZ: 0, yaw: 0, pitch: 0, fire: false, aim: false, reload: false, switchWeapon: "sniper", jump: false, timestamp: Date.now() });
+    await a.expectNo("weapon_switched", 500);
+    await b.expectNo("weapon_switched", 100);
 
-    // Switch to rifle: both clients are notified.
-    a.emit({ type: "player_input", moveX: 0, moveZ: 0, yaw: 0, pitch: 0, fire: false, aim: false, reload: false, switchWeapon: "rifle", jump: false, timestamp: Date.now() });
+    // Prototype names are not items: credits stay intact and an error comes back.
+    a.emit({ type: "purchase", item: "toString" });
+    const err = await a.waitFor("error");
+    expect(err.message).toBe("Unknown item");
+
+    // Buying the rifle equips it and both clients are notified.
+    a.emit({ type: "purchase", item: "rifle" });
     const rifleA = await a.waitFor("weapon_switched");
     const rifleB = await b.waitFor("weapon_switched");
     expect(rifleA.playerId).toBe(a.socket.id);
     expect(rifleA.weapon).toBe("rifle");
-    expect(rifleB.playerId).toBe(a.socket.id);
     expect(rifleB.weapon).toBe("rifle");
+    const credits = await a.waitFor("score_update");
+    expect(credits.credits).toBe(10000 - 1500);
 
-    // Switch to sniper: both clients are notified.
-    a.emit({ type: "player_input", moveX: 0, moveZ: 0, yaw: 0, pitch: 0, fire: false, aim: false, reload: false, switchWeapon: "sniper", jump: false, timestamp: Date.now() });
-    const sniperA = await a.waitFor("weapon_switched");
-    const sniperB = await b.waitFor("weapon_switched");
-    expect(sniperA.weapon).toBe("sniper");
-    expect(sniperB.weapon).toBe("sniper");
+    // Switching back to the pistol (always owned) is broadcast too.
+    a.emit({ type: "player_input", moveX: 0, moveZ: 0, yaw: 0, pitch: 0, fire: false, aim: false, reload: false, switchWeapon: "pistol", jump: false, timestamp: Date.now() });
+    const pistolA = await a.waitFor("weapon_switched");
+    const pistolB = await b.waitFor("weapon_switched");
+    expect(pistolA.weapon).toBe("pistol");
+    expect(pistolB.weapon).toBe("pistol");
   });
 
-  it("combat: authoritative sniper hit kills the target, who then respawns; aiming away misses", async () => {
+  it("combat: authoritative sniper hit kills the target, ends the round, and both respawn for round 2; aiming away misses", async () => {
     await startMatchInRoom("Combat Room", "Alpha", "Beta");
 
-    // Equip the sniper (one body shot deals 110 damage, enough to kill from full health).
-    a.emit({ type: "player_input", moveX: 0, moveZ: 0, yaw: 0, pitch: 0, fire: false, aim: false, reload: false, switchWeapon: "sniper", jump: false, timestamp: Date.now() });
+    // Buy and equip the sniper (one body shot deals 110 damage, enough to kill from full health).
+    a.emit({ type: "purchase", item: "sniper" });
     await a.waitFor("weapon_switched");
     await b.waitFor("weapon_switched");
 
-    // Alpha aims at Beta (spawns: attackers [-17,-13], defenders [16,-12]) and fires.
-    // Fire direction for yaw=-PI/2 is approx (+X, 0, 0), which points at Beta.
+    // Shots only count once the round is live.
+    await a.waitForRoundState("active");
+    await b.waitForRoundState("active");
+
+    // Alpha aims straight at Beta (spawns: attackers [-17,-13], defenders [16,-12]) and fires
+    // at eye level. Forward is (-sin yaw, -cos yaw), so yaw = atan2(-dx, -dz). The shot passes
+    // over the low crate at (15,-13) and hits Beta in the head.
+    const aimYaw = Math.atan2(-(16 - -17), -(-12 - -13));
     a.emit({
-      type: "player_input", moveX: 0, moveZ: 0, yaw: -Math.PI / 2, pitch: 0,
+      type: "player_input", moveX: 0, moveZ: 0, yaw: aimYaw, pitch: 0,
       fire: true, aim: false, reload: false, switchWeapon: undefined, jump: false, timestamp: Date.now(),
     });
 
@@ -237,16 +264,35 @@ describe("SANDLINE multiplayer combat, respawn and weapons", () => {
     expect(diedB.victimId).toBe(b.socket.id);
 
     // Score state updates on both clients.
-    const scoreA = await a.waitFor("score_update");
+    // (Earlier score_update messages came from the sniper purchase; skip to the kill.)
+    let scoreA = await a.waitFor("score_update");
+    while (scoreA.kills < 1) scoreA = await a.waitFor("score_update");
     expect(scoreA.playerId).toBe(a.socket.id);
     expect(scoreA.kills).toBeGreaterThanOrEqual(1);
-    await b.waitFor("score_update");
+    // The kill pays the kill reward (10000 - 2400 for the sniper + 150).
+    expect(scoreA.credits).toBe(10000 - 2400 + 150);
+    // The victim's death count is broadcast straight away, not on respawn.
+    let victimScore = await b.waitFor("score_update");
+    while (victimScore.playerId !== b.socket.id) victimScore = await b.waitFor("score_update");
+    expect(victimScore.deaths).toBe(1);
 
-    // The victim respawns after RESPAWN_DELAY and both clients are notified.
-    const respawnedA = await a.waitFor("player_respawned");
-    expect(respawnedA.playerId).toBe(b.socket.id);
-    const respawnedB = await b.waitFor("player_respawned");
-    expect(respawnedB.playerId).toBe(b.socket.id);
+    // Eliminating the only defender ends the round for the attackers.
+    const endingA = await a.waitForRoundState("ending");
+    expect(endingA.teamScores.attackers).toBe(1);
+    // Round income: the winner gets the win reward on top.
+    let roundPay = await a.waitFor("score_update");
+    while (roundPay.playerId !== a.socket.id || roundPay.credits === scoreA.credits) roundPay = await a.waitFor("score_update");
+    expect(roundPay.credits).toBe(10000 - 2400 + 150 + 1400);
+    await b.waitForRoundState("ending");
+
+    // Round 2 starts: the victim is spawned again and both clients are notified.
+    const nextRound = await a.waitForRoundState("buy");
+    expect(nextRound.round).toBe(2);
+    let spawned = await a.waitFor("player_spawned");
+    while (spawned.playerId !== b.socket.id) spawned = await a.waitFor("player_spawned");
+    expect(spawned.health).toBe(100);
+    await a.waitForRoundState("active");
+    await b.waitForRoundState("active");
 
     // Negative: aiming away from a live target produces a miss.
     a.emit({
@@ -258,5 +304,61 @@ describe("SANDLINE multiplayer combat, respawn and weapons", () => {
     expect(missA.targetId).toBeNull();
     const missB = await b.waitFor("shoot_validated");
     expect(missB.hit).toBe(false);
+  });
+  it("semi-automatic fire needs a fresh press and reloads take time (BUG-024)", async () => {
+    await startMatchInRoom("Trigger Room", "Alpha", "Beta");
+    await a.waitForRoundState("active");
+    const input = (extra: Record<string, unknown>) => a.emit({
+      type: "player_input", moveX: 0, moveZ: 0, yaw: 0, pitch: 0, fire: false, aim: false,
+      reload: false, switchWeapon: undefined, jump: false, timestamp: Date.now(), ...extra,
+    });
+
+    // Press: one pistol shot.
+    input({ fire: true });
+    const first = await a.waitFor("shoot_validated");
+    // Still held after the fire interval: the semi-automatic pistol does not fire again.
+    await new Promise((r) => setTimeout(r, 250));
+    input({ fire: true });
+    await a.expectNo("shoot_validated", 400);
+    // Release and press again: a second shot.
+    input({ fire: false });
+    input({ fire: true });
+    const second = await a.waitFor("shoot_validated");
+    expect(second.ammo).toBe(first.ammo - 1);
+    input({ fire: false });
+
+    // Reloading does not refill the magazine at once...
+    input({ reload: true });
+    input({});
+    await a.expectNo("reloaded", 600);
+    // ...only after the pistol's 1.4 s reload time.
+    await new Promise((r) => setTimeout(r, 1000));
+    input({});
+    const reloaded = await a.waitFor("reloaded");
+    expect(reloaded.ammo).toBe(12);
+  });
+  it("announces new players and relays chat inside the room (BUG-025)", async () => {
+    a.emit({ type: "leave_room" });
+    b.emit({ type: "leave_room" });
+    await new Promise((r) => setTimeout(r, 150));
+    a.queue = [];
+    b.queue = [];
+    a.emit({ type: "create_room", roomName: "Chat Room", playerName: "Alpha" });
+    const created = await a.waitFor("room_created");
+    b.emit({ type: "join_room", roomCode: created.roomCode, playerName: "Beta" });
+    await b.waitFor("room_joined");
+
+    const joined = await a.waitFor("player_joined");
+    expect(joined.player.id).toBe(b.socket.id);
+    expect(joined.player.name).toBe("Beta");
+    await b.expectNo("player_joined", 300);
+
+    b.emit({ type: "chat", message: "  hello\u0007 team  " });
+    const chatA = await a.waitFor("chat");
+    expect(chatA).toMatchObject({ playerId: b.socket.id, playerName: "Beta", message: "hello team" });
+    await b.waitFor("chat");
+
+    b.emit({ type: "chat", message: 42 });
+    expect((await b.waitFor("error")).message).toBe("Invalid chat message");
   });
 });

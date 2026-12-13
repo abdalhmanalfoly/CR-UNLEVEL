@@ -32,7 +32,7 @@ in place as the mount point.
 
 ## Pre-installed dependencies (usable via npm install, no on-the-spot downloads)
 
-- `three` (+ `@types/three`) — 3D rendering (the default direction; if 2D is explicitly wanted, `phaser` is also pre-installed)
+- `three` (+ `@types/three`) — 3D rendering
 - `@dimforge/rapier3d-compat` — physics engine
 - `phaser` — 2D engine (fallback)
 - `vite` + `typescript` + `react/react-dom` + `react-router` + `@vitejs/plugin-react` — build and UI shell
@@ -43,11 +43,10 @@ in place as the mount point.
 
 - `boot.ts` — the placeholder scene and the `startGame(canvas)` / `stopGame()` contract used by `pages/Home.tsx`
 - `engine.ts` — fixed-timestep loop (60Hz, decoupled from frame rate)
-- `state.ts` — title/playing/paused/gameover state machine
 - `input.ts` — keyboard/mouse + touch input, **control-direction conventions are fixed** (W forward/S backward/A left/D right, intuitive mouse directions) — the most frequent playtest defect is a reversed direction mapping; when changing the conventions, sync the assertions in `scripts/verify-game.mjs`. `dispose()` detaches every listener — call it from your teardown path.
 - `audio.ts` — Web Audio synthesized SFX + mute toggle. Owns two window listeners and an AudioContext, so it has a `dispose()` too — call it in your teardown path next to `input.dispose()` (the placeholder `boot.ts` creates no AudioSystem, which is why its dispose list has no audio line; add one when you do). Reads/writes `localStorage` defensively (never throws when storage is blocked)
 - `storage.ts` — localStorage persistence; every call is wrapped, so a blocked storage degrades to the fallback value instead of throwing
-- `config.ts` / `types.ts` — tuning parameters and object pools (zero allocation in the hot loop)
+- `config.ts` — tuning parameters (keep the hot loop free of allocations: reuse scratch vectors)
 
 ## Placeholder scene (src/game/boot.ts)
 

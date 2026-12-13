@@ -97,12 +97,10 @@ Alive counters + kill/death stats per team. Currently barely used by boot (alive
 | **Outputs** | `onBotFire(botId, from, to, accuracy)` → boot applies damage to player; `onBotKilled(botId)` → credits/killfeed/round check. |
 | **Must NOT** | Depend on the server or on RoundManager directly (it doesn't — good boundary). |
 
-## 5.8 Legacy Enemies (`src/game/enemies.ts` — `EnemyManager`)
+## 5.8 Legacy Enemies (removed)
 
-Three archetypes (fighter/charger/heavy per README) with callbacks (`damagePlayer`,
-`enemyShot`, `killed`). Instantiated by boot and included in shoot targets, but no spawn
-policy drives it in normal play — **superseded by bots** (02 HIGH-2). Must not be extended;
-candidate for removal after migration of any still-needed behavior.
+The old `EnemyManager` (`src/game/enemies.ts`) was superseded by bots and has been removed
+(BUG-035). Bots in `ai/bot.ts` are the only opponents.
 
 ## 5.9 Input (`src/game/input.ts` — `Input`)
 

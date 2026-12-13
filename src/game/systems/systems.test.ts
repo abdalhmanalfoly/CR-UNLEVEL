@@ -105,6 +105,49 @@ describe("round manager", () => {
   });
 });
 
+describe("round manager full match (BUG-012)", () => {
+  function run(rm: RoundManager, seconds: number): void {
+    for (let t = 0; t < seconds; t += 0.1) rm.update(0.1);
+  }
+
+  it("plays rounds 1, 2, 3 in order with a 3 s freeze after the buy clock runs out", () => {
+    const rm = new RoundManager({ maxRounds: 3, winScore: 2, buyTime: 20, freezeTime: 3, roundTime: 75 });
+    rm.startMatch();
+    expect(rm.roundNumber).toBe(1);
+    run(rm, 20.05);
+    expect(rm.stateName).toBe("freeze");
+    expect(rm.roundTimeLeft).toBeLessThanOrEqual(3);
+    run(rm, 3.1);
+    expect(rm.stateName).toBe("active");
+
+    rm.endRound("attackers", "elimination");
+    run(rm, 8.1); // ending -> round 2 side switch
+    expect(rm.stateName).toBe("sideSwitch");
+    expect(rm.roundNumber).toBe(2);
+    run(rm, 8.1); // side switch -> buy, still round 2
+    expect(rm.stateName).toBe("buy");
+    expect(rm.roundNumber).toBe(2);
+
+    run(rm, 20.05 + 3.1);
+    rm.endRound("defenders", "time_expired");
+    run(rm, 8.1);
+    expect(rm.roundNumber).toBe(3);
+    expect(rm.stateName).toBe("buy");
+  });
+
+  it("ends a best of 3 once a side wins 2 rounds", () => {
+    const rm = new RoundManager({ maxRounds: 3, winScore: Math.floor(3 / 2) + 1, buyTime: 0.01, freezeTime: 0.01, roundTime: 999 });
+    rm.startMatch();
+    for (let r = 0; r < 2; r++) {
+      run(rm, 0.3);
+      rm.endRound("attackers", "elimination");
+      run(rm, 16.5);
+    }
+    expect(rm.winner).toBe("attackers");
+    expect(rm.stateName).toBe("matchOver");
+  });
+});
+
 describe("economy", () => {
   it("can afford and purchase", () => {
     const econ = new EconomyManager({ startCredits: 1000 });

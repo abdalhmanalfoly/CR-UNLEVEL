@@ -52,7 +52,11 @@ filenames or existing docs alone.
 - **Runtime layout:** client dev server on port **3000**; game/multiplayer server on port
   **3001** (`server/index.ts`, tsx in dev); tests use their own ports (31337–31339).
 - **Persistence:** none server-side (in-memory rooms); client-side `localStorage` only.
-- **Repository state:** not a Git repository — no history, no branches, no CI.
+- **Repository state:** a Git repository (see `git log`); no CI workflow yet.
+- **Source of truth:** `docs/audit/` is the authoritative technical baseline. A subsystem is
+  marked ✅ in these documents only when an automated check covers it: a Vitest test
+  (`npm test`) or the browser smoke check (`npm run verify`, which needs a local Chrome or Edge).
+  Say which one in the Evidence column.
 
 Maintained by: see [10_DEVELOPER_GUIDE.md](10_DEVELOPER_GUIDE.md) for conventions before editing.
 

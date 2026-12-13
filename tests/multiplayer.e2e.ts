@@ -1,25 +1,60 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 
 const SERVER = "http://localhost:31339";
+const CLIENT = "http://localhost:3000";
 
-function waitForWindow(page: any, expr: string, timeout = 15000): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error("timed out waiting for window condition: " + expr)), timeout);
-    const iv = setInterval(async () => {
-      try {
-        const v = await page.evaluate(expr);
-        if (v != null) { clearTimeout(t); clearInterval(iv); resolve(v); }
-      } catch {}
-    }, 100);
+type Vec3 = { x: number; y: number; z: number };
+
+/** Shape of the client the game exposes on window for tests (see src/game/net/client.ts). */
+type TestNetClient = {
+  myPlayerId: string | null;
+  isConnected: boolean;
+  setReady(ready: boolean): void;
+  startMatch(): void;
+  sendPlayerInput(input: Record<string, unknown>): void;
+  onMatchStart?: (...args: unknown[]) => void;
+  onRoundState?: (state: string, ...rest: unknown[]) => void;
+  onPlayerUpdated?: (playerId: string, updates: { position?: Vec3 }) => void;
+};
+
+type TestWindow = Window & {
+  __roomCode?: string;
+  __networkClient?: TestNetClient;
+  __e2e?: { matchStarted: boolean; roundState: string | null; positions: Record<string, Vec3> };
+};
+
+function gameUrl(name: string, room?: string): string {
+  const params = new URLSearchParams({ mp: "1", server: SERVER, name });
+  if (room) params.set("room", room);
+  return `${CLIENT}/?${params.toString()}`;
+}
+
+/** Waits for the client to report a room code (a real function, so errors surface instead of being swallowed). */
+async function waitForRoomCode(page: Page): Promise<string> {
+  const handle = await page.waitForFunction(() => (window as TestWindow).__roomCode ?? null, undefined, { timeout: 15000 });
+  return (await handle.jsonValue()) as string;
+}
+
+/**
+ * Wraps the game's own network handlers so the test can observe events
+ * without replacing the game's behaviour.
+ */
+async function instrument(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const w = window as TestWindow;
+    const client = w.__networkClient!;
+    const state = { matchStarted: false, roundState: null as string | null, positions: {} as Record<string, Vec3> };
+    w.__e2e = state;
+    const prevStart = client.onMatchStart;
+    client.onMatchStart = (...args: unknown[]) => { state.matchStarted = true; prevStart?.(...args); };
+    const prevRound = client.onRoundState;
+    client.onRoundState = (s: string, ...rest: unknown[]) => { state.roundState = s; prevRound?.(s, ...rest); };
+    const prevUpdate = client.onPlayerUpdated;
+    client.onPlayerUpdated = (pid, updates) => {
+      if (updates?.position) state.positions[pid] = { ...updates.position };
+      prevUpdate?.(pid, updates);
+    };
   });
-}
-
-async function getWindow(page: any, expr: string): Promise<any> {
-  return page.evaluate(expr);
-}
-
-async function setOnWindow(page: any, expr: string): Promise<void> {
-  await page.evaluate(expr);
 }
 
 test.beforeEach(async ({ page }) => {
@@ -29,72 +64,80 @@ test.beforeEach(async ({ page }) => {
 
 test("two browser clients connect to the same multiplayer room and start a match", async ({ page, browser }) => {
   // Client A creates a room (no room param -> onConnect creates one).
-  await page.goto(`http://localhost:3000/?mp=1&server=${SERVER}&name=Alpha`, { waitUntil: "domcontentloaded" });
-
-  const roomCode = await waitForWindow(page, "(window as any).__roomCode");
-  expect(typeof roomCode).toBe("string");
+  await page.goto(gameUrl("Alpha"), { waitUntil: "domcontentloaded" });
+  const roomCode = await waitForRoomCode(page);
   expect(roomCode.length).toBeGreaterThan(0);
-  const aPlayerId = await getWindow(page, "(window as any).__networkClient.myPlayerId");
+  const aPlayerId = await page.evaluate(() => (window as TestWindow).__networkClient!.myPlayerId);
   expect(typeof aPlayerId).toBe("string");
-  await setOnWindow(page, "(window as any).__networkClient.onMatchStart = () => { (window as any).__matchStarted = true; };");
+  await instrument(page);
 
   // Client B joins the same room.
-  const pageB = await browser.newContext().then((c) => c.newPage());
-  await pageB.goto(`http://localhost:3000/?mp=1&server=${SERVER}&name=Beta&room=${encodeURIComponent(roomCode)}`, {
-    waitUntil: "domcontentloaded",
-  });
-  const bRoomCode = await waitForWindow(pageB, () => (window as any).__roomCode);
-  expect(bRoomCode).toBe(roomCode);
-  const bPlayerId = await getWindow(pageB, "(window as any).__networkClient.myPlayerId");
+  const contextB = await browser.newContext();
+  const pageB = await contextB.newPage();
+  await pageB.goto(gameUrl("Beta", roomCode), { waitUntil: "domcontentloaded" });
+  expect(await waitForRoomCode(pageB)).toBe(roomCode);
+  const bPlayerId = await pageB.evaluate(() => (window as TestWindow).__networkClient!.myPlayerId);
   expect(typeof bPlayerId).toBe("string");
   expect(bPlayerId).not.toBe(aPlayerId);
-  await setOnWindow(pageB, "(window as any).__networkClient.onMatchStart = () => { (window as any).__matchStarted = true; };");
+  await instrument(pageB);
 
-  // Both clients are connected and in the same room.
-  const aConnected = await getWindow(page, "(window as any).__networkClient.isConnected");
-  const bConnected = await getWindow(pageB, "(window as any).__networkClient.isConnected");
-  expect(aConnected).toBe(true);
-  expect(bConnected).toBe(true);
+  expect(await page.evaluate(() => (window as TestWindow).__networkClient!.isConnected)).toBe(true);
+  expect(await pageB.evaluate(() => (window as TestWindow).__networkClient!.isConnected)).toBe(true);
 
-  // Client A hosts and starts the match; both clients observe match_start.
-  await setOnWindow(page, "(window as any).__networkClient.startMatch();");
-  await waitForWindow(page, "(window as any).__matchStarted === true");
-  await waitForWindow(pageB, "(window as any).__matchStarted === true");
+  // Both players ready up, then the host starts the match; both clients observe match_start.
+  await page.evaluate(() => (window as TestWindow).__networkClient!.setReady(true));
+  await pageB.evaluate(() => (window as TestWindow).__networkClient!.setReady(true));
+  // Retry the start until the server has registered both ready flags.
+  await expect.poll(async () => {
+    await page.evaluate(() => (window as TestWindow).__networkClient!.startMatch());
+    return page.evaluate(() => (window as TestWindow).__e2e!.matchStarted);
+  }, { timeout: 10000 }).toBe(true);
+  await pageB.waitForFunction(() => (window as TestWindow).__e2e!.matchStarted === true);
 
-  // Client A moves; client B receives the authoritative position update for A.
-  await setOnWindow(pageB, `(window as any).__networkClient.onPlayerUpdated = (pid, updates) => { if (pid === "${aPlayerId}") (window as any).__remoteUpdated = updates; };`);
-  await setOnWindow(page, `(window as any).__networkClient.sendPlayerInput({ moveX: 0, moveZ: 1, yaw: 0, pitch: 0, fire: false, aim: false, reload: false, switchWeapon: undefined, jump: false, timestamp: Date.now() });`);
-  await waitForWindow(pageB, "(window as any).__remoteUpdated && (window as any).__remoteUpdated.position", 15000);
-  const remotePos = await getWindow(pageB, "(window as any).__remoteUpdated.position");
-  expect(remotePos).toBeTruthy();
-  expect(Math.hypot(remotePos.x, remotePos.z)).toBeGreaterThan(0);
+  // Movement is only accepted in the live round, after the (shortened) buy and freeze phases.
+  await page.waitForFunction(() => (window as TestWindow).__e2e!.roundState === "active", undefined, { timeout: 15000 });
 
-  await page.close();
-  await pageB.close();
+  // Client A walks forward for about a second; client B sees A's authoritative position move.
+  const startHandle = await pageB.waitForFunction(
+    (pid) => (window as TestWindow).__e2e!.positions[pid] ?? null,
+    aPlayerId as string,
+    { timeout: 15000 },
+  );
+  const start = (await startHandle.jsonValue()) as Vec3;
+  await page.evaluate(async () => {
+    const client = (window as TestWindow).__networkClient!;
+    for (let i = 0; i < 20; i++) {
+      client.sendPlayerInput({ moveX: 0, moveZ: 1, yaw: 0, pitch: 0, fire: false, aim: false, reload: false, jump: false, timestamp: Date.now() });
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  });
+  await expect.poll(async () => {
+    const pos = await pageB.evaluate((pid) => (window as TestWindow).__e2e!.positions[pid] ?? null, aPlayerId as string);
+    return pos ? Math.hypot(pos.x - start.x, pos.z - start.z) : 0;
+  }, { timeout: 10000 }).toBeGreaterThan(0.1);
+
+  await contextB.close();
 });
 
 test("clients in different rooms are isolated", async ({ browser }) => {
-  const pageA = await browser.newContext().then((c) => c.newPage());
-  await pageA.goto(`http://localhost:3000/?mp=1&server=${SERVER}&name=Gamma`, { waitUntil: "domcontentloaded" });
-  const roomA = await waitForWindow(pageA, "(window as any).__roomCode");
+  const contextA = await browser.newContext();
+  const pageA = await contextA.newPage();
+  await pageA.goto(gameUrl("Gamma"), { waitUntil: "domcontentloaded" });
+  const roomA = await waitForRoomCode(pageA);
 
-  const pageB = await browser.newContext().then((c) => c.newPage());
-  await pageB.goto(`http://localhost:3000/?mp=1&server=${SERVER}&name=Delta&room=${encodeURIComponent(roomA)}`, {
-    waitUntil: "domcontentloaded",
-  });
-  const roomB = await waitForWindow(pageB, "(window as any).__roomCode");
-  expect(roomB).toBe(roomA);
+  const contextB = await browser.newContext();
+  const pageB = await contextB.newPage();
+  await pageB.goto(gameUrl("Delta", roomA), { waitUntil: "domcontentloaded" });
+  expect(await waitForRoomCode(pageB)).toBe(roomA);
 
-  // A third client in a different room must have a different room code.
-  const pageC = await browser.newContext().then((c) => c.newPage());
-  await pageC.goto(`http://localhost:3000/?mp=1&server=${SERVER}&name=Epsilon&room=OTHER_ROOM`, {
-    waitUntil: "domcontentloaded",
-  });
-  const roomC = await waitForWindow(pageC, () => (window as any).__roomCode);
-  expect(roomC).toBe("OTHER_ROOM");
+  // A third client creates its own room and must get a different room code.
+  const contextC = await browser.newContext();
+  const pageC = await contextC.newPage();
+  await pageC.goto(gameUrl("Epsilon"), { waitUntil: "domcontentloaded" });
+  const roomC = await waitForRoomCode(pageC);
   expect(roomC).not.toBe(roomA);
 
-  await pageA.close();
-  await pageB.close();
-  await pageC.close();
+  await contextA.close();
+  await contextB.close();
+  await contextC.close();
 });

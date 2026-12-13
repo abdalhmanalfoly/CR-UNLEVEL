@@ -28,3 +28,7 @@ verification-shots
 
 # Local build cleanup history
 .game-build-files.json
+
+# Playwright run output
+test-results
+playwright-report

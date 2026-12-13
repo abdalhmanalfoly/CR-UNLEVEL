@@ -4,6 +4,11 @@ Read-only, evidence-based assessment of the implementation as inspected (full re
 `src/`, `server/`, `scripts/`, `tests/`, all configs). Severity: **Critical / High / Medium / Low**.
 Every finding cites its location. "Unverified" marks what could not be confirmed.
 
+> **Note (BUG-038):** this audit was written before `docs/audit/` and overstated several
+> things as working (solo physics, bot wall collision and sight, `verify-game.mjs`). Those were
+> broken at the time and have since been fixed (BUG-002, BUG-011, BUG-014, BUG-021). Treat
+> `docs/audit/` as the baseline, and see the "Covered by" notes below for what checks each claim.
+
 ---
 
 ## A. What Is Genuinely Working (do not break these)
@@ -14,7 +19,7 @@ Every finding cites its location. "Unverified" marks what could not be confirmed
 | W2 | Solo game loop: fixed-timestep 60 Hz, render decoupled, FPS degradation guard | `engine.ts`, `boot.ts:render()` |
 | W3 | Round/economy/weapons/damage/team logic is pure, deterministic, unit-tested (18+ assertions) | `src/game/systems/*.ts`, `systems.test.ts` |
 | W4 | Authoritative MP server core: rooms, team balance, start gating (host + ≥2 ready), movement speed clamps, fire cone hit-test, reload, purchases, deaths, timed respawn — integration-tested over real sockets on port 31338 | `server/index.ts`, `net/multiplayer2.test.ts` |
-| W5 | Smoke self-check pipeline: build-output verification plugin + Playwright render/direction/pause/console checks | `scripts/build-output.ts`, `scripts/verify-game.mjs` |
+| W5 | Smoke self-check pipeline: build-output verification plugin + browser render/direction/floor/HUD/pause/console checks (it failed on a missing pistol model until BUG-021) | `scripts/build-output.ts`, `scripts/verify-game.mjs` (needs a local Chrome or Edge) |
 | W6 | Clean teardown contract: `dispose()` releases loop, listeners, audio, bots, GPU resources, globals | `boot.ts:dispose()` |
 | W7 | Weapon GLBs for rifle/sniper load, auto-centered/scaled, fall back to procedural geometry on failure | `boot.ts:loadWeapons()`, `public/assets/weapons/` |
 
@@ -181,7 +186,7 @@ Every finding cites its location. "Unverified" marks what could not be confirmed
 
 | Feature | Class |
 |---|---|
-| Solo round-based FPS (movement, bots, weapons, economy, FX, audio, UI, restart) | **Completed & verified** (build + live run + tests) |
+| Solo round-based FPS (movement, bots, weapons, economy, FX, audio, UI, restart) | **Completed** — unit tests cover physics, bots, weapons and economy; run `npm run verify` in a browser before calling it verified |
 | Multiplayer server core (rooms, combat, respawn, purchases) | **Completed core, incomplete game loop** (CRIT-2/CRIT-3) |
 | Multiplayer client experience (lobby UI, match end, reconciliation) | **Partially implemented** |
 | Bomb plant/defuse | **Planned** (logic + tests exist; no wiring) |

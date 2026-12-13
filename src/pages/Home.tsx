@@ -1,5 +1,17 @@
 import { useEffect, useRef } from 'react'
-import { startGame, stopGame } from '@/game/boot'
+
+/** Port `npm run dev:server` listens on (server/index.ts defaults PORT to 3001). */
+const DEFAULT_SERVER_PORT = 3001
+
+/**
+ * Where the multiplayer server is: VITE_MP_SERVER_URL when set at build time, otherwise the
+ * same host the page was loaded from, on the server's default port (works on localhost and LAN).
+ */
+function defaultServerUrl(): string {
+  const fromEnv = import.meta.env.VITE_MP_SERVER_URL as string | undefined
+  if (fromEnv) return fromEnv
+  return `${window.location.protocol}//${window.location.hostname}:${DEFAULT_SERVER_PORT}`
+}
 
 export default function Home() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -9,13 +21,24 @@ export default function Home() {
     const params = new URLSearchParams(window.location.search)
     const multiplayer = params.get("mp") === "1"
       ? {
-          serverUrl: params.get("server") || "http://localhost:31337",
+          serverUrl: params.get("server") || defaultServerUrl(),
           playerName: params.get("name") || "Player",
           room: params.get("room") || undefined,
         }
       : undefined
-    void startGame(canvas, multiplayer)
-    return () => stopGame()
+    // The game (Three.js, Rapier, Socket.IO) is loaded as its own chunks after the page shell,
+    // so the first download stays small (BUG-029).
+    let cancelled = false
+    let stop: (() => void) | null = null
+    void import('@/game/boot').then((game) => {
+      if (cancelled) return
+      stop = game.stopGame
+      void game.startGame(canvas, multiplayer)
+    })
+    return () => {
+      cancelled = true
+      stop?.()
+    }
   }, [])
 
   return (
@@ -36,7 +59,7 @@ export default function Home() {
           </div>
           <div className="ammo-panel"><small id="weapon-name">AR-4</small><div><strong id="ammo">30</strong><span>/</span><b id="reserve">90</b></div><em id="reload-label"></em></div>
           <div id="killfeed" className="killfeed"></div>
-          <div className="controls-hint">WASD حركة <i>•</i> R تلقيم <i>•</i> 1/2 سلاح <i>•</i> Shift ركض</div>
+          <div className="controls-hint">WASD حركة <i>•</i> R تلقيم <i>•</i> 1/2/3 سلاح <i>•</i> Shift ركض</div>
         </div>
 
         <div id="crosshair" className="crosshair"><i></i><i></i><i></i><i></i><b></b></div>
@@ -65,8 +88,8 @@ export default function Home() {
           <div className="modal wide">
             <div className="modal-head"><div><small id="buy-kicker">مرحلة التجهيز</small><h2 id="buy-title">استعد للجولة التالية</h2><p id="round-result">اختر معداتك بحكمة.</p></div><div className="buy-balance"><small>الرصيد المتاح</small><strong id="buy-credits">$800</strong></div></div>
             <div className="buy-grid">
-              <button className="buy-card" data-buy="rifle" type="button"><span className="slot">01</span><div className="weapon-icon rifle-icon"></div><h3>AR-4</h3><p>بندقية آلية متوازنة للمدى القريب والمتوسط.</p><footer><b>مملوك</b><em>تجهيز</em></footer></button>
-              <button className="buy-card" data-buy="sniper" type="button"><span className="slot">02</span><div className="weapon-icon sniper-icon"></div><h3>LR-8</h3><p>طلقة حاسمة ومنظار دقيق. بطيئة عند التحرك.</p><footer><b>$1,200</b><em>شراء وتجهيز</em></footer></button>
+              <button className="buy-card" data-buy="rifle" type="button"><span className="slot">01</span><div className="weapon-icon rifle-icon"></div><h3>AR-4</h3><p>بندقية آلية متوازنة للمدى القريب والمتوسط.</p><footer><b>$1,500</b><em>شراء وتجهيز</em></footer></button>
+              <button className="buy-card" data-buy="sniper" type="button"><span className="slot">02</span><div className="weapon-icon sniper-icon"></div><h3>LR-8</h3><p>طلقة حاسمة ومنظار دقيق. بطيئة عند التحرك.</p><footer><b>$2,400</b><em>شراء وتجهيز</em></footer></button>
               <button className="buy-card armor-card" data-buy="armor" type="button"><span className="slot">+</span><div className="armor-icon">◆</div><h3>درع تكتيكي</h3><p>يمتص 50٪ من الضرر حتى نفاد قيمته.</p><footer><b>$650</b><em>+50 درع</em></footer></button>
             </div>
             <div className="buy-actions"><span id="buy-tip">القضاء على خصم يمنحك $150</span><button id="next-round-btn" className="primary-btn" type="button">ابدأ الجولة <kbd>SPACE</kbd></button></div>

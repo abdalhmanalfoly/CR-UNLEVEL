@@ -140,3 +140,31 @@ export class WeaponSystem {
     }
   }
 }
+
+/**
+ * A timed reload: nothing moves from reserve into the magazine until the timer runs out,
+ * and cancelling (for example by switching weapons) refills nothing (BUG-024).
+ */
+export class ReloadTimer {
+  private remaining = 0;
+
+  get active(): boolean { return this.remaining > 0; }
+
+  /** Starts a reload of the equipped weapon; false when one is running or it cannot reload. */
+  start(weapons: WeaponSystem, seconds: number): boolean {
+    if (this.active || !weapons.canReload()) return false;
+    this.remaining = Math.max(seconds, 1e-6);
+    return true;
+  }
+
+  cancel(): void { this.remaining = 0; }
+
+  /** Advances the timer; returns true on the frame the magazine is refilled. */
+  update(weapons: WeaponSystem, dt: number): boolean {
+    if (!this.active) return false;
+    this.remaining -= dt;
+    if (this.remaining > 0) return false;
+    this.remaining = 0;
+    return weapons.reload();
+  }
+}

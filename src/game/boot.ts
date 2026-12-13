@@ -5,20 +5,31 @@ import { Input } from "./input";
 import { AudioSystem } from "./audio";
 import { World } from "./world";
 import { Effects } from "./effects";
-import { EnemyManager, type Enemy, type EnemyCallbacks } from "./enemies";
-import { GAME, WEAPONS, QUALITY, mulberry32, TEAMS, DEFENDER_SPAWNS, MAP_BLOCKS, type TeamId, type WeaponId } from "./config";
+import { GAME, WEAPONS, QUALITY, mulberry32, TEAMS, DEFENDER_SPAWNS, MAP_BLOCKS, type TeamId, type WeaponId, type WeaponSpec } from "./config";
 import { highScore } from "./storage";
 import { RoundManager, type RoundState } from "./systems/round";
 import { EconomyManager } from "./systems/economy";
 import { TeamManager } from "./systems/team";
-import { WeaponSystem } from "./systems/weapons";
+import { WeaponSystem, ReloadTimer } from "./systems/weapons";
 import { applyDamage, type HitRegion, type DamageConfig } from "./systems/damage";
-import { initPhysics, createPlayerCapsule, createPlayerCapsuleAsync, getPlayerPosition, setPlayerPosition, movePlayer, jumpPlayer, isPlayerGrounded, raycast, stepPhysics, addStaticWorldColliders, disposePhysics, getPhysicsGeneration } from "./systems/collision";
+import { moveDirection } from "../shared/movement";
+import { BODY_BOTTOM_Y, BODY_RADIUS, BODY_TOP_Y, HEAD_CENTER_Y, HEAD_RADIUS } from "../shared/hitscan";
+import { initPhysics, createPlayerCapsule, createPlayerCapsuleAsync, getPlayerPosition, setPlayerPosition, setPlayerVelocity, movePlayer, jumpPlayer, isPlayerGrounded, raycast, stepPhysics, addStaticWorldColliders, disposePhysics, getPhysicsGeneration } from "./systems/collision";
 import { BotManager } from "./ai/bot";
+import { eyePosition, viewDirection, SPAWN_CLEARANCE } from "./systems/aim";
+import { shouldAdvanceSimulation, type GameMode } from "./systems/simulation";
 import { networkClient } from "./net/client";
-import type { S2CPlayerInfo } from "@/shared/types";
+import { removeAndDispose } from "./systems/disposal";
+import { TEST_HOOKS_ENABLED } from "./testHooks";
+import { BOT_ROLE_LABELS, fallbackWeaponShape, killfeedEntry, renderKillfeedItem } from "./ui/hud";
+import { NET_TICK_RATE, type S2CPlayerInfo } from "@/shared/types";
 
-type Mode = "title" | "playing" | "paused" | "buy" | "victory" | "gameover" | "roundSummary";
+/** Weapons with a model file in public/assets/weapons/<id>/model.glb (see CREDITS.md). */
+const SHIPPED_WEAPON_MODELS: ReadonlySet<WeaponId> = new Set<WeaponId>(["rifle", "sniper"]);
+
+type Mode = GameMode;
+
+const ARMOR_COST = 650;
 
 interface DebugSnapshot { mode: Mode; health: number; armor: number; credits: number; round: number; enemies: number; calls: number; triangles: number; fps: number; assets: number; lastShot: string; weapon: { present: boolean; visible: boolean; center: number[]; size: number[] }; }
 
@@ -79,10 +90,7 @@ class Game {
   private botManager: BotManager;
 
   // Enemies (existing system)
-  private readonly enemies: EnemyManager;
-  private readonly enemyCallbacks: EnemyCallbacks;
   private readonly shootables: THREE.Object3D[] = [];
-  private readonly enemyTargets: THREE.Object3D[] = [];
 
   // Multiplayer
   private networkMode = false;
@@ -91,6 +99,10 @@ class Game {
   private roomCode: string | null = null;
   private readonly remotePlayers = new Map<string, RemotePlayerData>();
   private inputSendTimer = 0;
+  private lastSentInput: { fire: boolean; jump: boolean; switchWeapon: WeaponId; aim: boolean } | null = null;
+  private hostId: string | null = null;
+  private lobbyPlayers: S2CPlayerInfo[] = [];
+  private reloadRequested = false;
 
   // Game state
   private mode: Mode = "title";
@@ -100,7 +112,14 @@ class Game {
   private health = 100;
   private armor = 0;
   private hasHelmet = false;
-  private credits: number = GAME.START_CREDITS;
+  /** Multiplayer balance, as last reported by the server. */
+  private netCredits: number = GAME.START_CREDITS;
+  /** Single source of truth for money: the EconomyManager offline, the server online. */
+  private get credits(): number {
+    return this.networkMode ? this.netCredits : this.economy.getCredits("attackers");
+  }
+  /** Set when the player dies; their bought gear is lost before the next round. */
+  private diedThisRound = false;
   private kills = 0;
   private deaths = 0;
   private shots = 0;
@@ -108,9 +127,11 @@ class Game {
   private currentWeapon: WeaponId = "pistol";
   private triggerHeld = false;
   private triggerPressed = false;
+  /** Trigger state sampled this frame (held or tapped), sent to the server. */
+  private fireInputThisFrame = false;
   private aiming = false;
   private fireCooldown = 0;
-  private reloadTimer = 0;
+  private readonly reloading = new ReloadTimer();
   private weaponKick = 0;
   private bob = 0;
   private stepTimer = 0;
@@ -147,12 +168,11 @@ class Game {
     this.weaponRig.visible = false;
     this.world = new World(this.scene);
     this.effects = new Effects(this.scene, this.camera);
-    this.enemies = new EnemyManager(this.scene);
     this.input = new Input(canvas);
 
     // Initialize subsystems
     this.roundManager = new RoundManager(
-      { maxRounds: GAME.MAX_ROUNDS, winScore: Math.ceil(GAME.MAX_ROUNDS / 2) + 1 },
+      { maxRounds: GAME.MAX_ROUNDS, winScore: Math.floor(GAME.MAX_ROUNDS / 2) + 1 },
       (state) => this.onRoundStateChanged(state),
       (winner, reason) => this.onRoundEnded(winner, reason),
     );
@@ -160,15 +180,9 @@ class Game {
     this.teamManager = new TeamManager();
     this.weaponSystem = new WeaponSystem();
     this.botManager = new BotManager(this.scene, this.world, this.raycaster, {
-      onBotFire: (botId, from, to, accuracy) => this.onBotFire(botId, from, to, accuracy),
+      onBotFire: (botId, from, to, hit, weapon) => this.onBotFire(botId, from, to, hit, weapon),
       onBotKilled: (botId) => this.onBotKilled(botId),
     });
-
-    this.enemyCallbacks = {
-      damagePlayer: (amount) => this.damagePlayer(amount),
-      enemyShot: (from, to, hit) => { this.effects.tracer(from, to, true); this.audio.enemyShot(); if (!hit) this.effects.burst(to, 3, 0.5); },
-      killed: (enemy, headshot) => this.onEnemyKilled(enemy, headshot),
-    };
 
     this.bindUI();
     this.resize();
@@ -179,21 +193,25 @@ class Game {
     this.loop.start();
     void this.loadWeapons();
     window.__gameProbe = () => ({ x: this.playerPos.x, y: this.playerPos.y, z: this.playerPos.z });
-    window.__gameDebug = () => {
-      const model = this.getWeaponModel();
-      const box = model ? new THREE.Box3().setFromObject(model) : null;
-      const center = box ? box.getCenter(new THREE.Vector3()).toArray() : [];
-      const size = box ? box.getSize(new THREE.Vector3()).toArray() : [];
-      return { mode: this.mode, health: this.health, armor: this.armor, credits: this.credits, round: this.roundManager.roundNumber, enemies: this.botManager.getAliveCount(), calls: this.renderer.info.render.calls, triangles: this.renderer.info.render.triangles, fps: Math.round(this.fps), assets: this.loadedAssets, lastShot: this.lastShot, weapon: { present: !!model, visible: !!model?.visible, center, size } };
-    };
-    window.__gameTest = {
-      start: () => this.beginMatch(),
-      busy: () => { this.beginMatch(); this.updateUI(); },
-      target: () => { const bots = this.botManager.getBots(); const e = bots.find((bot) => bot.isAlive); if (e) { this.yaw = 0; this.pitch = -0.15; e.getGroup().position.set(this.playerPos.x, 0, this.playerPos.z - 3); } },
-      winRound: () => { for (const b of this.botManager.getBots()) if (b.isAlive) b.takeDamage(999); },
-      loseRound: () => { this.grace = 0; this.damagePlayer(999); },
-      end: (victory) => { this.kills = victory ? 2 : 0; this.endMatch(); },
-    };
+    // The hooks below can win rounds or end the match, so they only exist in dev and
+    // e2e builds (BUG-039). __gameProbe above only reads the player's position.
+    if (TEST_HOOKS_ENABLED) {
+      window.__gameDebug = () => {
+        const model = this.getWeaponModel();
+        const box = model ? new THREE.Box3().setFromObject(model) : null;
+        const center = box ? box.getCenter(new THREE.Vector3()).toArray() : [];
+        const size = box ? box.getSize(new THREE.Vector3()).toArray() : [];
+        return { mode: this.mode, health: this.health, armor: this.armor, credits: this.credits, round: this.roundManager.roundNumber, enemies: this.botManager.getAliveCount(), calls: this.renderer.info.render.calls, triangles: this.renderer.info.render.triangles, fps: Math.round(this.fps), assets: this.loadedAssets, lastShot: this.lastShot, weapon: { present: !!model, visible: !!model?.visible, center, size } };
+      };
+      window.__gameTest = {
+        start: () => this.beginMatch(),
+        busy: () => { this.beginMatch(); this.updateUI(); },
+        target: () => { const bots = this.botManager.getBots(); const e = bots.find((bot) => bot.isAlive); if (e) { this.yaw = 0; this.pitch = -0.15; e.getGroup().position.set(this.playerPos.x, 0, this.playerPos.z - 3); } },
+        winRound: () => { for (const b of this.botManager.getBots()) if (b.isAlive) b.takeDamage(999); },
+        loseRound: () => { this.grace = 0; this.damagePlayer(999); },
+        end: (victory) => { this.kills = victory ? 2 : 0; this.endMatch(); },
+      };
+    }
 
     // Multiplayer setup
     if (multiplayer) {
@@ -213,6 +231,8 @@ class Game {
         this.myPlayerId = playerId;
         this.myTeam = team;
         this.roomCode = roomCode;
+        this.hostId = playerId;
+        this.updateLobbyUI();
       };
       networkClient.onRoomJoined = (roomCode, roomName, playerId, playerName, team, players, hostId) => {
         console.log("[NET] onRoomJoined", roomCode);
@@ -220,9 +240,27 @@ class Game {
         this.myPlayerId = playerId;
         this.myTeam = team;
         this.roomCode = roomCode;
+        this.hostId = hostId;
+        this.lobbyPlayers = players;
         for (const p of players) {
           if (p.id !== playerId) this.spawnRemotePlayer(p);
         }
+        this.updateLobbyUI();
+      };
+      networkClient.onPlayerList = (players) => {
+        this.lobbyPlayers = players;
+        this.updateLobbyUI();
+      };
+      networkClient.onHostChanged = (newHostId) => {
+        this.hostId = newHostId;
+        this.updateLobbyUI();
+      };
+      networkClient.onReloaded = (playerId, ammo, reserve) => {
+        if (playerId !== this.myPlayerId) return;
+        const current = this.weaponSystem.getCurrentAmmo();
+        current.magazine = ammo;
+        current.reserve = reserve;
+        this.updateUI();
       };
       networkClient.onPlayerJoined = (player) => {
         if (player.id !== this.myPlayerId) this.spawnRemotePlayer(player);
@@ -230,7 +268,7 @@ class Game {
       networkClient.onPlayerLeft = (playerId) => {
         const rp = this.remotePlayers.get(playerId);
         if (rp) {
-          this.scene.remove(rp.mesh);
+          removeAndDispose(rp.mesh);
           this.remotePlayers.delete(playerId);
         }
       };
@@ -246,14 +284,17 @@ class Game {
         if (updates.alive !== undefined) rp.alive = updates.alive;
       };
       networkClient.onMatchStart = (roundState, round, roundTimeLeft, teamScores, players) => {
-        this.roundManager["round"] = round;
-        this.roundManager["roundTimer"] = roundTimeLeft;
+        this.weaponSystem.resetMatch();
+        this.kills = 0; this.deaths = 0; this.shots = 0; this.hits = 0;
         for (const p of players) {
           if (p.id === this.myPlayerId) {
             this.myTeam = p.team;
             this.health = p.health;
             this.armor = p.armor;
             this.currentWeapon = p.weapon;
+            // Start where the server put us, not at the single-player spawn.
+            setPlayerPosition(p.position.x, p.position.y, p.position.z);
+            this.playerPos.set(p.position.x, p.position.y, p.position.z);
           }
           if (p.id !== this.myPlayerId) {
             const rp = this.remotePlayers.get(p.id);
@@ -269,6 +310,7 @@ class Game {
           }
         }
         this.setMode("playing");
+        this.roundManager.syncFromServer(roundState, round, roundTimeLeft, teamScores);
         this.requestLock();
       };
       networkClient.onPlayerSpawned = (playerId, position, team, health, armor, weapon) => {
@@ -312,11 +354,18 @@ class Game {
         }
       };
       networkClient.onRoundState = (state, round, roundTimeLeft, teamScores) => {
-        this.roundManager["round"] = round;
-        this.roundManager["roundTimer"] = roundTimeLeft;
+        this.roundManager.syncFromServer(state, round, roundTimeLeft, teamScores);
+      };
+      networkClient.onMatchOver = (winner, teamScores) => {
+        // The server decides when a multiplayer match is over; show the end screen for our team.
+        const mine = this.myTeam ?? "attackers";
+        this.endMatch(winner === mine, teamScores[mine]);
       };
       networkClient.onWeaponSwitched = (playerId, weapon) => {
         if (playerId === this.myPlayerId) {
+          // The server only switches us to weapons we own (e.g. right after a purchase).
+          this.weaponSystem.getWeapon(weapon).owned = true;
+          this.weaponSystem.equip(weapon);
           this.currentWeapon = weapon;
           this.weaponModels.forEach((m, k) => { m.visible = k === weapon; });
         } else {
@@ -328,7 +377,7 @@ class Game {
         if (playerId === this.myPlayerId) {
           this.kills = kills;
           this.deaths = deaths;
-          this.credits = credits;
+          this.netCredits = credits;
         }
       };
       networkClient.onPlayerRespawned = (playerId, position, team) => {
@@ -360,7 +409,7 @@ class Game {
 
     const params = new URLSearchParams(location.search);
     if (params.get("state") === "play") this.beginMatch();
-    if (params.get("state") === "busy") window.__gameTest.busy();
+    if (params.get("state") === "busy") window.__gameTest?.busy();
   }
 
   private on<T extends Event>(target: Window | Document | HTMLElement, type: string, fn: (event: T) => void, options?: AddEventListenerOptions): void {
@@ -420,7 +469,21 @@ class Game {
   private weaponModels: Map<WeaponId, THREE.Group> = new Map();
 
   private async loadWeapons(): Promise<void> {
-    await Promise.all((["pistol", "rifle", "sniper"] as WeaponId[]).map(async (id) => {
+    const all: WeaponId[] = ["pistol", "rifle", "sniper"];
+    const markLoaded = () => {
+      this.loadedAssets++;
+      if (this.loadedAssets === all.length) window.__ASSETS_READY__ = true;
+    };
+    // Only fetch the models that ship in public/assets/weapons; the rest are built locally,
+    // so a missing file never shows up as a 404 in the console.
+    for (const id of all) {
+      if (SHIPPED_WEAPON_MODELS.has(id)) continue;
+      const local = this.makeFallbackWeapon(id);
+      this.weaponModels.set(id, local);
+      this.weaponRig.add(local);
+      markLoaded();
+    }
+    await Promise.all(all.filter((id) => SHIPPED_WEAPON_MODELS.has(id)).map(async (id) => {
       try {
         const url = new URL(`assets/weapons/${id}/model.glb`, document.baseURI).href;
         const gltf = await new GLTFLoader().loadAsync(url);
@@ -439,25 +502,24 @@ class Game {
         this.weaponModels.set(id, placement);
         this.weaponRig.add(placement);
         this.weaponSystem.getWeapon(id);
-        this.loadedAssets++;
-        if (this.loadedAssets === 3) window.__ASSETS_READY__ = true;
+        markLoaded();
       } catch (error) {
         console.warn(`Weapon asset ${id} unavailable; using local fallback`, error);
         const fallback = this.makeFallbackWeapon(id);
         this.weaponModels.set(id, fallback);
         this.weaponRig.add(fallback);
-        this.loadedAssets++;
-        if (this.loadedAssets === 3) window.__ASSETS_READY__ = true;
+        markLoaded();
       }
     }));
   }
 
   private makeFallbackWeapon(id: WeaponId): THREE.Group {
     const group = new THREE.Group();
-    const mat = new THREE.MeshStandardMaterial({ color: id === "rifle" ? 0x364644 : 0x596044, roughness: 0.55, metalness: 0.35 });
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.13, id === "rifle" ? 0.75 : 1.0), mat);
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.45, 8), mat);
-    barrel.rotation.x = Math.PI / 2; barrel.position.z = -0.55; group.add(body, barrel);
+    const shape = fallbackWeaponShape(id);
+    const mat = new THREE.MeshStandardMaterial({ color: shape.color, roughness: 0.55, metalness: 0.35 });
+    const body = new THREE.Mesh(new THREE.BoxGeometry(...shape.body), mat);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, shape.barrelLength, 8), mat);
+    barrel.rotation.x = Math.PI / 2; barrel.position.z = shape.barrelZ; group.add(body, barrel);
     group.visible = id === this.currentWeapon;
     return group;
   }
@@ -479,6 +541,12 @@ class Game {
   }
 
   private onRoundStateChanged(state: RoundState): void {
+    if (this.networkMode) {
+      // The server runs the round: only show the matching screen, no bots or local resets.
+      if (state === "buy") this.openBuy();
+      else if (state === "freeze" || state === "active") { if (this.mode === "buy") this.setMode("playing"); }
+      return;
+    }
     if (state === "buy") this.openBuy();
     else if (state === "freeze") this.prepareRound();
     else if (state === "active") {
@@ -499,16 +567,24 @@ class Game {
   }
 
   private onRoundEnded(winner: TeamId, reason: string): void {
+    if (!this.networkMode) {
+      // The player is always on the attacking side in single player.
+      if (winner === "attackers") this.economy.rewardRoundWin("attackers");
+      else this.economy.rewardRoundLoss("attackers");
+      this.updateUI();
+    }
     this.showBanner(`جولة انتهت`, winner === "attackers" ? "الهجوم فاز" : "الدفاع فاز", `السبب: ${reason}`, 3.0);
   }
 
   private beginMatch(): void {
+    if (this.networkMode) { this.networkLobbyAction(); return; }
     this.health = 100; this.armor = 0; this.hasHelmet = false;
     this.kills = 0; this.deaths = 0; this.shots = 0; this.hits = 0;
-    this.credits = GAME.START_CREDITS;
+    this.diedThisRound = false;
     this.economy.resetMatch();
     this.teamManager.resetMatch();
     this.weaponSystem.resetMatch();
+    this.showWeapon("pistol");
     this.audio.startMusic();
     // Round 1 starts with the default loadout: go straight from "buy" into the short freeze,
     // so the RoundManager reaches "active" a few seconds later instead of idling in "buy".
@@ -516,13 +592,40 @@ class Game {
     this.roundManager.startRound();
   }
 
+  /** Multiplayer title screen button: toggle ready, or (host, everyone ready) start the match. */
+  private networkLobbyAction(): void {
+    if (!networkClient.isInRoom) return;
+    const me = this.lobbyPlayers.find((p) => p.id === this.myPlayerId);
+    const readyCount = this.lobbyPlayers.filter((p) => p.ready).length;
+    if (this.hostId === this.myPlayerId && me?.ready && readyCount >= 2) {
+      networkClient.startMatch();
+      return;
+    }
+    networkClient.setReady(!me?.ready);
+  }
+
+  private updateLobbyUI(): void {
+    if (!this.networkMode) return;
+    const me = this.lobbyPlayers.find((p) => p.id === this.myPlayerId);
+    const readyCount = this.lobbyPlayers.filter((p) => p.ready).length;
+    const isHost = this.hostId !== null && this.hostId === this.myPlayerId;
+    const label = isHost && me?.ready && readyCount >= 2 ? "ابدأ المباراة" : me?.ready ? "إلغاء الجاهزية" : "جاهز";
+    const btn = document.querySelector("#start-btn span");
+    if (btn) btn.textContent = label;
+    const note = document.querySelector(".start-note");
+    if (note) note.textContent = `الغرفة ${this.roomCode ?? "…"} • جاهزون ${readyCount}/${this.lobbyPlayers.length}${isHost ? " • أنت المضيف" : ""}`;
+  }
+
   private beginRound(): void {
+    if (this.networkMode) return; // the server starts rounds on its own clock
     // startRound() moves the RoundManager into "freeze"; prepareRound() does the rest.
     this.roundManager.startRound();
   }
 
   private spawnBotsForRound(): void {
     if (!this.botManager) return;
+    // Remove last round's bots first, so reused ids (100, 101, ...) refer to the new ones.
+    this.botManager.dispose();
     const round = this.roundManager.roundNumber;
     const count = Math.min(2 + round * 2, 7);
     const spawns = DEFENDER_SPAWNS;
@@ -537,13 +640,27 @@ class Game {
   private resetPlayerState(): void {
     const spawn = this.world.playerSpawn;
     setPlayerPosition(spawn.x, spawn.y, spawn.z);
+    setPlayerVelocity(0, 0, 0);
     this.playerPos.copy(spawn);
     this.yaw = 0; this.pitch = 0;
-    this.fireCooldown = 0; this.reloadTimer = 0; this.grace = 2.2; this.weaponKick = 0;
-    this.health = 100; this.armor = 0; this.hasHelmet = false;
-    this.currentWeapon = "pistol";
+    this.fireCooldown = 0; this.reloading.cancel(); this.grace = 2.2; this.weaponKick = 0;
+    this.health = 100;
+    if (this.diedThisRound) {
+      // Gear bought for a round is lost on death; survivors keep armor and weapons.
+      this.armor = 0; this.hasHelmet = false;
+      this.weaponSystem.resetMatch();
+      this.diedThisRound = false;
+    }
+    // Keep the 3D model, HUD and fire stats on the weapon the WeaponSystem actually has equipped.
+    this.showWeapon(this.weaponSystem.getCurrentWeapon());
     this.aiming = false;
     this.triggerHeld = false; this.triggerPressed = false;
+  }
+
+  private showWeapon(id: WeaponId): void {
+    this.weaponSystem.equip(id);
+    this.currentWeapon = id;
+    this.weaponModels.forEach((model, key) => { model.visible = key === id; });
   }
 
   private pause(): void {
@@ -563,58 +680,76 @@ class Game {
 
   private openBuy(): void {
     if (document.pointerLockElement) document.exitPointerLock();
+    // New buy phase: refill magazines of owned weapons and per-round equipment.
+    if (!this.networkMode) this.weaponSystem.resetRound();
     this.setMode("buy");
     $("round-result").textContent = `النتيجة الآن ${this.roundManager.scores.attackers} — ${this.roundManager.scores.defenders}. جهّز نفسك للجولة ${this.roundManager.roundNumber}.`;
     this.updateBuyUI();
   }
 
-  private endMatch(): void {
+  private endMatch(victoryOverride?: boolean, roundsWonOverride?: number): void {
     if (document.pointerLockElement) document.exitPointerLock();
     if (this.botManager) this.botManager.dispose();
-    const victory = this.roundManager.scores.attackers > this.roundManager.scores.defenders;
+    const victory = victoryOverride ?? this.roundManager.scores.attackers > this.roundManager.scores.defenders;
     this.setMode(victory ? "victory" : "gameover");
     $("end-title").textContent = victory ? "تم تأمين المجمع" : "فشلت العملية";
     $("end-subtitle").textContent = victory ? "أداء تكتيكي ممتاز. خط الرمل تحت السيطرة." : "الخصم حسم المواجهة. أعد تنظيم معداتك وحاول مجددًا.";
     $("end-badge").textContent = victory ? "MISSION COMPLETE" : "MISSION FAILED";
     $("stat-kills").textContent = String(this.kills);
     $("stat-accuracy").textContent = `${this.shots ? Math.round(this.hits / this.shots * 100) : 0}%`;
-    $("stat-rounds").textContent = String(this.roundManager.scores.attackers);
+    $("stat-rounds").textContent = String(roundsWonOverride ?? this.roundManager.scores.attackers);
     if (this.kills > highScore.get()) highScore.set(this.kills);
     this.audio.sfx(victory ? "win" : "lose");
   }
 
   private buy(item: WeaponId | "armor"): void {
     if (this.mode !== "buy") return;
-    const team = "attackers" as TeamId;
-    if (item === "armor") {
-      const result = this.weaponSystem.purchaseEquipment("armor", 650, this.credits);
-      if (result.success) { this.credits = result.remaining; this.armor = Math.min(100, this.armor + 50); this.audio.sfx("pickup"); }
-      else this.audio.dry();
-    } else {
-      const result = this.weaponSystem.purchaseWeapon(item, WEAPONS[item].cost, this.credits);
-      if (result.success) { this.credits = result.remaining; this.weaponSystem.equip(item); this.currentWeapon = item; this.audio.sfx("pickup"); }
-      else this.audio.dry();
+    if (this.networkMode) {
+      // The server validates the purchase and answers with weapon_switched / score_update.
+      networkClient.purchase(item);
+      return;
     }
+    const team: TeamId = "attackers";
+    if (item === "armor") {
+      // Armor can be topped up every round until it is full; the money comes out of the economy.
+      if (this.armor < 100 && this.economy.purchase(team, ARMOR_COST)) {
+        this.armor = Math.min(100, this.armor + 50);
+        this.audio.sfx("pickup");
+      } else this.audio.dry();
+    } else if (this.weaponSystem.getWeapon(item).owned) {
+      this.showWeapon(item); // already owned: the card just equips it
+      this.audio.sfx("ui");
+    } else if (this.economy.canAfford(team, WEAPONS[item].cost)) {
+      const result = this.weaponSystem.purchaseWeapon(item, WEAPONS[item].cost, this.credits);
+      if (result.success && this.economy.purchase(team, WEAPONS[item].cost)) {
+        this.showWeapon(item);
+        this.audio.sfx("pickup");
+      } else this.audio.dry();
+    } else this.audio.dry();
     this.updateUI(); this.updateBuyUI();
   }
 
   private updateBuyUI(): void {
     $("buy-credits").textContent = `$${this.credits.toLocaleString("en-US")}`;
-    const sniper = document.querySelector<HTMLButtonElement>('[data-buy="sniper"]')!;
-    const w = this.weaponSystem.getWeapon("sniper");
-    sniper.disabled = !w.owned && this.credits < WEAPONS.sniper.cost;
-    const footer = sniper.querySelector("footer")!;
-    footer.querySelector("b")!.textContent = w.owned ? "مملوك" : `$${WEAPONS.sniper.cost}`;
-    footer.querySelector("em")!.textContent = w.owned ? "تجهيز" : "شراء وتجهيز";
+    for (const id of ["rifle", "sniper"] as const) {
+      const card = document.querySelector<HTMLButtonElement>(`[data-buy="${id}"]`);
+      if (!card) continue;
+      const w = this.weaponSystem.getWeapon(id);
+      card.disabled = !w.owned && this.credits < WEAPONS[id].cost;
+      const footer = card.querySelector("footer")!;
+      footer.querySelector("b")!.textContent = w.owned ? "مملوك" : `$${WEAPONS[id].cost.toLocaleString("en-US")}`;
+      footer.querySelector("em")!.textContent = w.owned ? "تجهيز" : "شراء وتجهيز";
+    }
     const armor = document.querySelector<HTMLButtonElement>('[data-buy="armor"]')!;
-    armor.disabled = this.credits < 650 || this.armor >= 100;
+    armor.disabled = this.credits < ARMOR_COST || this.armor >= 100;
     armor.querySelector("footer em")!.textContent = this.armor >= 100 ? "الدرع مكتمل" : "+50 درع";
   }
 
   private switchWeapon(id: WeaponId): void {
     if (!this.weaponSystem.getWeapon(id).owned) return;
     this.currentWeapon = id;
-    this.reloadTimer = 0;
+    // Switching cancels a reload in progress; the magazine is only filled when a reload finishes.
+    this.reloading.cancel();
     this.fireCooldown = 0.25;
     this.aiming = false;
     this.weaponModels.forEach((model, key) => { model.visible = key === id; });
@@ -624,8 +759,7 @@ class Game {
   }
 
   private reload(): void {
-    if (this.weaponSystem.reload()) {
-      this.reloadTimer = WEAPONS[this.currentWeapon].reload;
+    if (this.reloading.start(this.weaponSystem, WEAPONS[this.currentWeapon].reload)) {
       this.aiming = false;
       this.audio.reload();
     }
@@ -634,17 +768,16 @@ class Game {
 
   private fire(): void {
     const spec = WEAPONS[this.currentWeapon];
-    if (this.fireCooldown > 0 || this.reloadTimer > 0 || this.roundManager.stateName !== "active") return;
+    if (this.fireCooldown > 0 || this.reloading.active || this.roundManager.stateName !== "active") return;
     if (!this.weaponSystem.hasAmmo()) { this.audio.dry(); this.fireCooldown = 0.28; return; }
 
     this.weaponSystem.consumeAmmo();
     this.shots++;
     this.fireCooldown = spec.interval;
 
-    _origin.copy(getPlayerPosition() || this.playerPos);
-    _origin.y -= 0.03;
-    const cp = Math.cos(this.pitch);
-    _direction.set(-Math.sin(this.yaw) * cp, Math.sin(this.pitch), -Math.cos(this.yaw) * cp);
+    // Shots start at the eye, where the camera is, so the crosshair matches the impact point.
+    eyePosition(_origin, getPlayerPosition() || this.playerPos);
+    viewDirection(_direction, this.yaw, this.pitch);
 
     let spread = spec.spread + this.playerSpeed * spec.moveSpread * 0.16 + this.weaponKick * 0.012;
     if (this.aiming) spread *= this.currentWeapon === "sniper" ? 0.08 : 0.45;
@@ -656,16 +789,14 @@ class Game {
 
     this.raycaster.set(_origin, _direction);
     this.raycaster.far = spec.range;
-    this.enemies.targets(this.enemyTargets);
     this.shootables.length = 0;
-    this.shootables.push(...this.world.collisionMeshes, ...this.enemyTargets, ...this.botManager.getShootableTargets());
+    this.shootables.push(...this.world.collisionMeshes, ...this.botManager.getShootableTargets());
     const hit = this.raycaster.intersectObjects(this.shootables, true)[0];
 
     if (hit) {
       _end.copy(hit.point);
-      const enemy = hit.object.userData.enemy as Enemy | undefined;
       const botId = hit.object.userData.botId as number | undefined;
-      this.lastShot = `${hit.object.name || "mesh"}:${hit.object.userData.part || "world"}:${enemy ? `${enemy.hp}/${enemy.role}` : botId ? `bot:${botId}` : "obstacle"}@${hit.distance.toFixed(2)}`;
+      this.lastShot = `${hit.object.name || "mesh"}:${hit.object.userData.part || "world"}:${botId !== undefined ? `bot:${botId}` : "obstacle"}@${hit.distance.toFixed(2)}`;
 
       if (botId !== undefined) {
         const headshot = hit.object.userData.part === "head";
@@ -681,24 +812,6 @@ class Game {
         }
         this.audio.sfx("hit");
         this.updateUI();
-      } else if (enemy?.alive) {
-        const headshot = hit.object.userData.part === "head";
-        const dmg = headshot ? spec.headDamage : spec.damage;
-        const killed = enemy.damage(dmg, headshot, this.enemyCallbacks) === "dead";
-        if (killed) {
-          this.hits++;
-          this.kills++;
-          this.economy.rewardKill("attackers");
-          this.credits = this.economy.getCredits("attackers");
-          this.showHitmarker(true);
-          this.effects.burst(_end, 14, 2.8);
-          this.audio.sfx("hit");
-        } else {
-          this.hits++;
-          this.showHitmarker(false);
-          this.effects.burst(_end, 8, 2.8);
-          this.audio.sfx("hit");
-        }
       } else {
         this.effects.burst(_end, 7, 1.8);
       }
@@ -731,35 +844,44 @@ class Game {
     this.audio.hurt();
     if (result.killed) {
       this.deaths++;
+      this.diedThisRound = true;
       this.finishRound(false);
     }
     this.updateUI();
   }
 
-  private onBotFire(botId: number, from: THREE.Vector3, to: THREE.Vector3, accuracy: number): void {
+  private readonly botFireEye = new THREE.Vector3();
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+
+  /** A short UI delay that dispose() cancels. */
+  private later(ms: number, run: () => void): void {
+    const timer = setTimeout(() => { this.timers.delete(timer); run(); }, ms);
+    this.timers.add(timer);
+  }
+
+  private onBotFire(botId: number, from: THREE.Vector3, to: THREE.Vector3, hit: boolean, weapon: WeaponSpec): void {
     this.effects.tracer(from, to, true);
     this.audio.enemyShot();
+    if (!hit) return; // the bot's accuracy roll missed
     const playerPos = getPlayerPosition();
     if (!playerPos) return;
-    const eye = new THREE.Vector3(playerPos.x, playerPos.y + GAME.PLAYER_EYE_HEIGHT, playerPos.z);
-    const dist = from.distanceTo(eye);
-    if (dist > this.weaponSystem.getCurrentSpec().range) return;
+    const eye = eyePosition(this.botFireEye, playerPos);
+    if (from.distanceTo(eye) > weapon.range) return; // the bot's weapon range, not the player's
     if (this.world.lineOfSight(from, eye, this.raycaster)) {
-      this.damagePlayer(WEAPONS.rifle.damage);
+      this.damagePlayer(weapon.damage);
     }
   }
 
-private onBotKilled(botId: number): void {
+  private onBotKilled(botId: number): void {
     this.kills++;
-    this.credits += GAME.KILL_REWARD;
     this.economy.rewardKill("attackers");
-    this.credits = this.economy.getCredits("attackers");
 
-    const item = document.createElement("div");
-    item.innerHTML = `<b>أنت</b> › 특수 요원 <span>+$${GAME.KILL_REWARD}</span>`;
+    const bot = this.botManager.getBots().find((b) => b.id === botId);
+    const victim = bot ? BOT_ROLE_LABELS[bot.role] : BOT_ROLE_LABELS.entry;
+    const item = renderKillfeedItem(document, killfeedEntry(victim, GAME.KILL_REWARD));
     $("killfeed").prepend(item);
     while ($("killfeed").children.length > 4) $("killfeed").lastElementChild?.remove();
-    setTimeout(() => item.remove(), 4200);
+    this.later(4200, () => item.remove());
     this.updateUI();
 
     if (this.botManager.getAliveCount() === 0 && this.roundManager.stateName === "active") {
@@ -777,34 +899,25 @@ private onBotKilled(botId: number): void {
       remote.alive = player.alive;
       return;
     }
-    const defaultPosition = { x: 0, y: GAME.PLAYER_HEIGHT, z: 0 };
+    const defaultPosition = { x: player.position.x, y: player.position.y, z: player.position.z };
     const group = new THREE.Group();
     group.position.set(defaultPosition.x, defaultPosition.y, defaultPosition.z);
     group.rotation.y = 0;
     const mat = new THREE.MeshStandardMaterial({ color: player.team === "attackers" ? 0x173f3d : 0x5c4a3a, roughness: 0.8 });
-    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.3, 0.6, 4, 8), mat);
-    body.position.y = 1.1;
+    // Same hitbox the server tests shots against (src/shared/hitscan.ts), with feet at y = 0.
+    const body = new THREE.Mesh(new THREE.CapsuleGeometry(BODY_RADIUS, BODY_TOP_Y - BODY_BOTTOM_Y - 2 * BODY_RADIUS, 4, 8), mat);
+    body.position.y = (BODY_TOP_Y + BODY_BOTTOM_Y) / 2;
     body.userData.botId = player.id;
     body.userData.part = "body";
     group.add(body);
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.23, 8, 6), mat);
-    head.position.y = 1.82;
+    const head = new THREE.Mesh(new THREE.SphereGeometry(HEAD_RADIUS, 8, 6), mat);
+    head.position.y = HEAD_CENTER_Y;
     head.userData.botId = player.id;
     head.userData.part = "head";
     group.add(head);
     group.visible = player.alive;
     this.scene.add(group);
     this.remotePlayers.set(player.id, { id: player.id, name: player.name, team: player.team, position: defaultPosition, rotation: 0, health: player.health, armor: player.armor, weapon: player.weapon, alive: player.alive, mesh: group, interpolatedPosition: { ...defaultPosition }, interpolatedRotation: 0, lastUpdateTime: Date.now() });
-  }
-
-  private onEnemyKilled(enemy: Enemy, headshot: boolean): void {
-    const role = enemy.role === "heavy" ? "ثقيل" : enemy.role === "rusher" ? "مهاجم" : "مقاتل";
-    const item = document.createElement("div");
-    item.innerHTML = `<b>أنت</b> ${headshot ? "◈" : "›"} ${role} <span>+$${GAME.KILL_REWARD}</span>`;
-    $("killfeed").prepend(item);
-    while ($("killfeed").children.length > 4) $("killfeed").lastElementChild?.remove();
-    setTimeout(() => item.remove(), 4200);
-    this.updateUI();
   }
 
   private showHitmarker(kill: boolean): void {
@@ -832,9 +945,10 @@ private onBotKilled(botId: number): void {
       else if (this.mode === "paused") this.resume();
     }
     if (this.mode !== "playing") return;
-    if (this.input.consumeAction("KeyR")) this.reload();
+    if (this.input.consumeAction("KeyR")) { this.reloadRequested = true; this.reload(); }
     if (this.input.consumeAction("Digit1")) this.switchWeapon("rifle");
     if (this.input.consumeAction("Digit2")) this.switchWeapon("sniper");
+    if (this.input.consumeAction("Digit3")) this.switchWeapon("pistol");
   }
 
   private update(dt: number): void {
@@ -842,13 +956,16 @@ private onBotKilled(botId: number): void {
     this.world.update(dt);
     this.effects.update(dt);
     this.handleActions();
-    stepPhysics(dt);
+    // A paused solo game (and the title and end screens) freezes physics and the round clock.
+    const simulate = shouldAdvanceSimulation(this.mode, this.networkMode);
+    if (simulate) stepPhysics(dt);
 
     if (this.bannerTimer > 0 && (this.bannerTimer -= dt) <= 0) $("round-banner").classList.remove("active");
     if (this.hitTimer > 0 && (this.hitTimer -= dt) <= 0) $("hitmarker").classList.remove("active");
     if (this.damageTimer > 0 && (this.damageTimer -= dt) <= 0) $("damage-flash").classList.remove("active");
 
-    this.roundManager.update(dt);
+    if (this.networkMode) this.roundManager.advanceClock(dt);
+    else if (simulate) this.roundManager.update(dt);
 
     if (this.mode === "title") {
       this.titleTime += dt * 0.09;
@@ -875,17 +992,9 @@ private onBotKilled(botId: number): void {
     this.grace = Math.max(0, this.grace - dt);
     this.weaponKick = Math.max(0, this.weaponKick - dt * 2.7);
 
-    if (this.reloadTimer > 0) {
-      this.reloadTimer -= dt;
-      if (this.reloadTimer <= 0) {
-        const w = WEAPONS[this.currentWeapon];
-        const needed = w.magazine - this.weaponSystem.getCurrentAmmo().magazine;
-        const moved = Math.min(needed, this.weaponSystem.getCurrentAmmo().reserve);
-        const ammo = this.weaponSystem.getCurrentAmmo();
-        ammo.magazine += moved;
-        ammo.reserve -= moved;
-        this.audio.sfx("pickup");
-      }
+    if (this.reloading.update(this.weaponSystem, dt)) {
+      this.audio.sfx("pickup");
+      this.updateUI();
     }
 
     const mx = this.input.moveX;
@@ -895,14 +1004,10 @@ private onBotKilled(botId: number): void {
     const speed = (sprint ? GAME.SPRINT_SPEED : GAME.WALK_SPEED) * (this.aiming ? 0.7 : 1);
 
     if (magnitude > 0.01) {
-      const nx = mx / Math.max(1, magnitude);
-      const nz = mz / Math.max(1, magnitude);
-      const fx = -Math.sin(this.yaw);
-      const fz = -Math.cos(this.yaw);
-      const rx = Math.cos(this.yaw);
-      const rz = -Math.sin(this.yaw);
-      const vx = (rx * nx + fx * nz) * speed;
-      const vz = (rz * nx + fz * nz) * speed;
+      // Shared with the server so both move the player identically.
+      const dir = moveDirection(this.yaw, mx, mz);
+      const vx = dir.x * speed;
+      const vz = dir.z * speed;
       movePlayer(vx, 0, vz);
       this.playerSpeed = speed;
       this.bob += dt * speed * 1.7;
@@ -917,28 +1022,43 @@ private onBotKilled(botId: number): void {
       if (isPlayerGrounded()) jumpPlayer(GAME.JUMP_SPEED);
     }
 
-    if (this.triggerHeld || this.triggerPressed) {
+    // Read the trigger once per frame, before the press flag is cleared, so the network input
+    // carries a quick tap too. The server applies the same semi-automatic rule (triggerFires).
+    const triggerDown = this.triggerHeld || this.triggerPressed;
+    this.fireInputThisFrame = triggerDown;
+    if (triggerDown) {
       if (WEAPONS[this.currentWeapon].automatic || this.triggerPressed) this.fire();
     }
     this.triggerPressed = false;
 
-    if (this.botManager && this.roundManager.stateName === "active") {
+    if (!this.networkMode && this.botManager && this.roundManager.stateName === "active") {
       this.botManager.update(dt, this.playerPos, this.health > 0);
     }
 
     if (this.networkMode && networkClient.isConnected && this.mode === "playing") {
-      networkClient.sendPlayerInput({
+      // Continuous movement/look goes out at NET_TICK_RATE; a change to a discrete action
+      // (trigger, reload, weapon, jump) is sent straight away so short taps are never lost.
+      const input = {
         moveX: this.input.moveX,
         moveZ: this.input.moveZ,
         yaw: this.yaw,
         pitch: this.pitch,
-        fire: this.triggerHeld || this.triggerPressed,
+        fire: this.fireInputThisFrame,
         aim: this.aiming,
-        reload: this.input.consumeAction("KeyR"),
+        reload: this.reloadRequested,
         switchWeapon: this.currentWeapon,
         jump: this.input.isHeld("Space"),
-        timestamp: Date.now(),
-      });
+      };
+      this.inputSendTimer -= dt;
+      const last = this.lastSentInput;
+      const discreteChange = !last || input.reload || input.fire !== last.fire || input.jump !== last.jump
+        || input.switchWeapon !== last.switchWeapon || input.aim !== last.aim;
+      if (discreteChange || this.inputSendTimer <= 0) {
+        networkClient.sendPlayerInput({ ...input, timestamp: Date.now() });
+        this.lastSentInput = input;
+        this.inputSendTimer = 1 / NET_TICK_RATE;
+        this.reloadRequested = false;
+      }
       for (const rp of this.remotePlayers.values()) {
         rp.interpolatedPosition.x += (rp.position.x - rp.interpolatedPosition.x) * Math.min(1, dt * 10);
         rp.interpolatedPosition.y += (rp.position.y - rp.interpolatedPosition.y) * Math.min(1, dt * 10);
@@ -950,14 +1070,13 @@ private onBotKilled(botId: number): void {
       }
     }
 
-    this.updateCamera(dt);
     this.updateUI();
   }
 
   private updateCamera(dt: number): void {
     const bobY = Math.abs(Math.sin(this.bob)) * Math.min(0.035, this.playerSpeed * 0.005);
-    const pos = getPlayerPosition() || this.playerPos;
-    this.camera.position.set(pos.x, pos.y + GAME.PLAYER_EYE_HEIGHT + bobY, pos.z);
+    eyePosition(this.camera.position, getPlayerPosition() || this.playerPos);
+    this.camera.position.y += bobY;
     this.camera.rotation.order = "YXZ";
     this.camera.rotation.y = this.yaw;
     this.camera.rotation.x = this.pitch;
@@ -965,13 +1084,15 @@ private onBotKilled(botId: number): void {
 
     const spec = WEAPONS[this.currentWeapon];
     const targetFov = this.aiming ? spec.fov : 75;
-    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, Math.min(1, dt * 12));
+    // Exponential smoothing gives the same feel at 60, 120 or 144 Hz.
+    const smoothing = 1 - Math.exp(-12 * dt);
+    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, smoothing);
     this.camera.updateProjectionMatrix();
 
     const aimX = this.aiming ? 0.0 : 0.30;
     const aimY = this.aiming ? -0.235 : -0.31;
-    this.weaponRig.position.x = THREE.MathUtils.lerp(this.weaponRig.position.x, aimX + Math.sin(this.bob * 0.5) * 0.006, dt * 12);
-    this.weaponRig.position.y = THREE.MathUtils.lerp(this.weaponRig.position.y, aimY - Math.abs(Math.sin(this.bob)) * 0.008, dt * 12);
+    this.weaponRig.position.x = THREE.MathUtils.lerp(this.weaponRig.position.x, aimX + Math.sin(this.bob * 0.5) * 0.006, smoothing);
+    this.weaponRig.position.y = THREE.MathUtils.lerp(this.weaponRig.position.y, aimY - Math.abs(Math.sin(this.bob)) * 0.008, smoothing);
     this.weaponRig.position.z = -0.67 + this.weaponKick * 0.075;
     this.weaponRig.rotation.x = -this.weaponKick * 0.055;
     $("scope").classList.toggle("active", this.aiming && this.currentWeapon === "sniper" && this.mode === "playing");
@@ -983,7 +1104,7 @@ private onBotKilled(botId: number): void {
     const now = performance.now();
     const dt = Math.min(0.05, (now - this.lastFrame) / 1000);
     this.lastFrame = now;
-    if (this.mode !== "title") this.updateCamera(dt);
+    this.updateCamera(dt); // once per rendered frame (it used to run in update() as well)
     this.renderer.render(this.scene, this.camera);
     this.fpsTime += dt;
     this.fpsFrames++;
@@ -1020,7 +1141,7 @@ private onBotKilled(botId: number): void {
     $("weapon-name").textContent = w.name;
     $("ammo").textContent = String(ammo.magazine);
     $("reserve").textContent = String(ammo.reserve);
-    $("reload-label").textContent = this.reloadTimer > 0 ? "جارٍ التلقيم…" : ammo.magazine === 0 ? "R للتلقيم" : "";
+    $("reload-label").textContent = this.reloading.active ? "جارٍ التلقيم…" : ammo.magazine === 0 ? "R للتلقيم" : "";
     const gap = 7 + this.weaponKick * 9 + this.playerSpeed * 0.8;
     $("crosshair").style.setProperty("--gap", `${gap.toFixed(1)}px`);
     if (this.mode === "buy") this.updateBuyUI();
@@ -1038,6 +1159,11 @@ private onBotKilled(botId: number): void {
     if (this.disposed) return;
     this.disposed = true;
     this.loop.stop();
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+    if (this.networkMode) networkClient.reset();
+    for (const rp of this.remotePlayers.values()) removeAndDispose(rp.mesh);
+    this.remotePlayers.clear();
     this.input.dispose();
     this.audio.dispose();
     if (this.botManager) this.botManager.dispose();
@@ -1057,6 +1183,9 @@ private onBotKilled(botId: number): void {
     delete window.__gameProbe;
     delete window.__gameDebug;
     delete window.__gameTest;
+    delete window.__roomCode;
+    window.__GAME_READY__ = false;
+    window.__ASSETS_READY__ = false;
   }
 }
 
@@ -1071,6 +1200,7 @@ export async function startGame(canvas: HTMLCanvasElement, multiplayer?: { serve
   // A stopGame()/startGame() happened while WASM was loading: this session is stale.
   if (!ready || activeGame !== game || gen !== getPhysicsGeneration()) return;
   addStaticWorldColliders(MAP_BLOCKS, GAME.MAP_X, GAME.MAP_Z);
-  await createPlayerCapsuleAsync({ x: 0, y: GAME.PLAYER_HEIGHT, z: 13.5 }, GAME.PLAYER_RADIUS, GAME.PLAYER_HEIGHT);
+  // The body translation is the player's feet, so spawn on the floor (see world.playerSpawn).
+  await createPlayerCapsuleAsync({ x: 0, y: SPAWN_CLEARANCE, z: 13.5 }, GAME.PLAYER_RADIUS, GAME.PLAYER_HEIGHT);
 }
 export function stopGame(): void { activeGame?.dispose(); activeGame = null; }

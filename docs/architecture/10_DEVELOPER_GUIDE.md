@@ -19,6 +19,7 @@ Useful scripts (all verified in `package.json`):
 | `npm run dev:all` | both at once |
 | `npm run check` | `tsc -b` — **client types only** (server is excluded, see §8) |
 | `npm run build` | `tsc -b && vite build` → `dist/` with output verification |
+| `npm run build:e2e` | Same build with `.env.e2e` (`VITE_E2E_HOOKS=true`): keeps the `window.__gameTest` / `__gameDebug` / `__networkClient` automation hooks for Playwright. Never ship it; `npm run build` leaves them out |
 | `npm run preview` | serve the built client (static) |
 | `npm run test` | vitest: unit + real-socket MP tests (ports 31337/31338) |
 | `npm run verify` | Playwright smoke self-check against `dist/` (build first!) |
@@ -43,8 +44,6 @@ src/
     input.ts               key/mouse → axes/actions (mapping conventions are FIXED)
     audio.ts               WebAudio synth SFX/music + mute
     effects.ts             pooled tracers/bursts/flash
-    enemies.ts             LEGACY enemy system (superseded by bots — do not extend)
-    state.ts               GameStateMachine (UNUSED in game flow)
     storage.ts             defensive localStorage wrapper
     ai/bot.ts              BotManager + 18-state FSM bots
     systems/
@@ -62,8 +61,7 @@ scripts/
   verify-game.mjs          Playwright smoke self-check (build first)
 tests/multiplayer.e2e.ts   Playwright e2e (server :31339 + vite preview :3000)
 docs/architecture/         this documentation set
-public/assets/weapons/     rifle/ sniper/ GLBs (pistol missing → fallback)
-public/rapier_wasm3d_bg.wasm
+public/assets/weapons/     rifle/ sniper/ GLBs (pistol is built in code)
 ```
 
 ## 3. The Non-Negotiable Contracts
@@ -149,9 +147,9 @@ npx playwright test   # tests/multiplayer.e2e.ts (boots its own servers)
    a stuck camera at origin in dev — that's CRIT-1, not your change.
 2. **Pistol GLB missing** → `Weapon asset pistol unavailable; using local fallback` warning
    is expected; add `public/assets/weapons/pistol/model.glb` to silence it.
-3. **`npm run check` does not check the server.** Type errors in `server/index.ts` surface
-   only when running tsx/vitest.
-4. **Phaser and lucide-react are installed but unused.** Don't reach for them by reflex.
+3. **`npm run check` covers client, server, scripts and e2e tests** (see the tsconfig references).
+4. **The game is loaded lazily.** `Home.tsx` imports `@/game/boot` dynamically, so Three.js,
+   Rapier and Socket.IO arrive as separate chunks; keep the entry chunk under 500 kB (checked by `npm run verify`).
 5. **Round `winScore` in solo** is 3 of 3 rounds (computed, not the majority-2 you might
    expect) — match-over actually triggers via the `maxRounds` guard; don't "fix" one side
    without the other (02 MED-4).

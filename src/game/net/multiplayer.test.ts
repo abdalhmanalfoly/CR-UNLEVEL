@@ -68,6 +68,9 @@ describe("SANDLINE multiplayer end-to-end", () => {
 
   beforeAll(async () => {
     process.env.PORT = String(port);
+    // Short buy and freeze phases: movement and shots only count once the round is live.
+    process.env.SANDLINE_BUY_SECONDS = "1";
+    process.env.SANDLINE_FREEZE_SECONDS = "0.2";
     // Dynamic import starts the server (it listens on module load) after PORT is set.
     serverRef = await import("../../../server/index.ts");
     await new Promise((r) => setTimeout(r, 250)); // let the http server begin listening
@@ -131,20 +134,43 @@ describe("SANDLINE multiplayer end-to-end", () => {
     }
   });
 
-  it("movement from A is received by B via player_updated", async () => {
+  it("movement from A is received by B via the per-tick player snapshot", async () => {
+    let state = await a.waitFor("round_state");
+    while (state.state !== "active") state = await a.waitFor("round_state");
     // Reset the server's lastInputTime for A with a null move, then move.
     a.emit({ type: "player_input", moveX: 0, moveZ: 0, yaw: 0, pitch: 0, fire: false, aim: false, reload: false, switchWeapon: undefined, jump: false, timestamp: Date.now() });
     await new Promise((r) => setTimeout(r, 120));
 
     a.emit({ type: "player_input", moveX: 0, moveZ: 1, yaw: 0.5, pitch: 0, fire: false, aim: false, reload: false, switchWeapon: undefined, jump: false, timestamp: Date.now() });
 
-    // B should receive a player_updated for A with the new position/rotation
-    const updated = await b.waitFor("player_updated");
-    expect(updated.playerId).toBe(a.socket.id);
-    expect(updated.updates.position).toBeTruthy();
-    expect(typeof updated.updates.rotation).toBe("number");
-    const { x, z } = updated.updates.position;
+    // B receives A's new position/rotation in the next tick's snapshot (one message per tick, BUG-028)
+    let snapshot = await b.waitFor("player_snapshot");
+    while (!snapshot.players.some((e: any) => e.playerId === a.socket.id && e.rotation === 0.5)) snapshot = await b.waitFor("player_snapshot");
+    const updated = snapshot.players.find((e: any) => e.playerId === a.socket.id);
+    expect(updated.position).toBeTruthy();
+    expect(typeof updated.rotation).toBe("number");
+    const { x, z } = updated.position;
     expect(Math.hypot(x, z)).toBeGreaterThan(0);
+  });
+
+  it("sends at most one movement message per server tick, however fast inputs arrive (BUG-028)", async () => {
+    let received = 0;
+    let perInput = 0;
+    const count = (msg: any) => {
+      if (msg?.type === "player_snapshot") received++;
+      if (msg?.type === "player_updated") perInput++;
+    };
+    b.socket.on("message", count);
+    // 120 inputs in one second (twice a 60 Hz frame rate), turning so every one changes state.
+    for (let i = 0; i < 120; i++) {
+      a.emit({ type: "player_input", moveX: 0, moveZ: 0, yaw: i * 0.01, pitch: 0, fire: false, aim: false, reload: false, switchWeapon: undefined, jump: false, timestamp: Date.now() });
+      await new Promise((r) => setTimeout(r, 1000 / 120));
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    b.socket.off("message", count);
+    expect(perInput).toBe(0);
+    expect(received).toBeGreaterThan(0);
+    expect(received).toBeLessThanOrEqual(40); // about 30 ticks in that second
   });
 
   it("a shot from A is validated authoritatively and produces state on both clients", async () => {
@@ -188,13 +214,17 @@ describe("SANDLINE multiplayer end-to-end", () => {
   });
 
   it("disconnecting a client removes or marks that player correctly", async () => {
-    const left = await new Promise<any>((resolve) => {
-      const t = setTimeout(() => resolve(null), 6000);
-      const h = (msg: any) => { if (msg && msg.type === "player_left") { clearTimeout(t); resolve(msg); } };
-      b.socket.on("message", h);
-    });
+    const aId = a.socket.id;
+    // Listen first, then act, then assert unconditionally (BUG-030).
+    b.queue = b.queue.filter((m) => m?.type !== "player_left" && m?.type !== "player_list");
+    const leftPromise = b.waitFor("player_left");
+    const rosterPromise = b.waitFor("player_list");
     a.disconnect();
-    if (left) expect(left.type).toBe("player_left");
+    const left = await leftPromise;
+    expect(left.playerId).toBe(aId);
+    // The roster sent to the remaining player no longer lists the disconnected one.
+    const roster = await rosterPromise;
+    expect(roster.players.map((p: any) => p.id)).not.toContain(aId);
   });
 });
 

@@ -19,7 +19,7 @@
 import { chromium } from "playwright";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36,13 +36,27 @@ if (!existsSync(join(DIST, "index.html"))) {
   console.error(`VERIFY FAIL: no build output at ${DIST} — run \`npm run build\` first`);
   process.exit(1);
 }
+// 0) Bundle budget: the entry script the page loads first must stay small; the game, Three.js
+// and Rapier load as separate chunks afterwards.
+const ENTRY_BUDGET_BYTES = 500 * 1024;
+{
+  const html = readFileSync(join(DIST, "index.html"), "utf8");
+  const entry = html.match(/<script[^>]+type="module"[^>]+src="([^"]+)"/)?.[1];
+  if (entry) {
+    const size = statSync(resolve(DIST, entry)).size;
+    if (size > ENTRY_BUDGET_BYTES) {
+      console.error(`VERIFY FAIL: entry chunk ${entry} is ${(size / 1024).toFixed(0)} kB (budget ${ENTRY_BUDGET_BYTES / 1024} kB)`);
+      process.exit(1);
+    }
+  }
+}
 const SHOTS = join(ROOT, "verification-shots");
 mkdirSync(SHOTS, { recursive: true });
 
 // Must match <canvas id="..."> in src/pages/Home.tsx. Change both together.
 const CANVAS_ID = "game-canvas";
 
-const MIME = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".wasm": "application/wasm" };
+const MIME = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".wasm": "application/wasm", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json", ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".webp": "image/webp", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".wav": "audio/wav" };
 
 const server = createServer(async (req, res) => {
   try {
@@ -70,8 +84,18 @@ const CANDIDATES = [
   process.env.CHROMIUM_PATH,
   "/opt/gchrome/opt/google/chrome/chrome",
   "/usr/bin/chromium-browser",
+  "/usr/bin/chromium",
   "/usr/bin/google-chrome",
-].filter(Boolean);
+  // Windows
+  process.env["PROGRAMFILES"] && join(process.env["PROGRAMFILES"], "Google/Chrome/Application/chrome.exe"),
+  process.env["PROGRAMFILES(X86)"] && join(process.env["PROGRAMFILES(X86)"], "Google/Chrome/Application/chrome.exe"),
+  process.env["PROGRAMFILES(X86)"] && join(process.env["PROGRAMFILES(X86)"], "Microsoft/Edge/Application/msedge.exe"),
+  process.env["PROGRAMFILES"] && join(process.env["PROGRAMFILES"], "Microsoft/Edge/Application/msedge.exe"),
+  process.env["LOCALAPPDATA"] && join(process.env["LOCALAPPDATA"], "Google/Chrome/Application/chrome.exe"),
+  // macOS
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+].filter((p) => p && (p === process.env.CHROMIUM_PATH || existsSync(p)));
 let browser;
 for (const exe of [null, ...CANDIDATES]) {
   try {
@@ -87,6 +111,7 @@ const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
 const consoleErrors = [];
 page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
 page.on("pageerror", (e) => consoleErrors.push(String(e)));
+page.on("response", (r) => { if (r.status() === 404) consoleErrors.push(`404 Not Found: ${r.url()}`); });
 
 await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "networkidle" });
 // The page boots through a React shell (src/main.tsx -> src/App.tsx -> src/pages/Home.tsx),
@@ -204,10 +229,31 @@ if (probe) {
   console.warn("WARN: window.__gameProbe not injected, skipping direction assertions (expose a player-coordinate probe in src/game/boot.ts)");
 }
 
+// 3b) Floor integrity: after a second of play the player must still be standing on the ground.
+if (probe) {
+  await page.waitForTimeout(1000);
+  const pos = await playerPos();
+  if (pos && pos.y < -0.1) fail(`player fell through the floor (y=${pos.y.toFixed(3)})`);
+}
+
+// 3c) HUD layout: the mute button must sit clear of the ammo panel while playing and paused.
+async function checkMuteClearsAmmo(label) {
+  const boxes = await page.evaluate(() => {
+    const mute = document.getElementById("mute-btn")?.getBoundingClientRect();
+    const ammo = document.querySelector(".ammo-panel")?.getBoundingClientRect();
+    return mute && ammo ? { muteBottom: mute.bottom, ammoTop: ammo.top } : null;
+  });
+  if (!boxes) return;
+  const separate = boxes.muteBottom <= boxes.ammoTop - 6;
+  if (!separate) fail(`${label}: mute button (bottom ${boxes.muteBottom}) overlaps the ammo panel (top ${boxes.ammoTop})`);
+}
+await checkMuteClearsAmmo("playing");
+
 // 4) Gameplay screenshot + Esc pause + restart
 await page.screenshot({ path: join(SHOTS, "02-gameplay.png") });
 await page.keyboard.press("Escape");
 await page.waitForTimeout(300);
+await checkMuteClearsAmmo("paused");
 await page.screenshot({ path: join(SHOTS, "03-paused.png") });
 
 // 5) Zero console errors

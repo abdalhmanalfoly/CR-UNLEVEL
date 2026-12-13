@@ -39,7 +39,7 @@ flowchart LR
 | A8 | Cheat: aim/wallhack | client raycasts visuals; server hit-test ignores walls (dot-cone only) | **server-side noclip + wall-shots possible** (no map geometry on server) | share `MAP_BLOCKS` AABBs server-side for LOS/hit blocking |
 | A9 | CORS | `origin: "*"` default | fine for LAN; allows any site to drive a local server via browser | restrict to deploy origin(s) |
 | A10 | Static assets | same-origin only; `verify-game.mjs` server has path traversal guard (its own); production static host is external | standard SPA hygiene | standard headers (CSP, X-Content-Type-Options) at host |
-| A11 | WASM/GLB loading | same-origin `/rapier_wasm3d_bg.wasm`, `assets/weapons/*` | poisoning requires host compromise | integrity via hosting controls |
+| A11 | WASM/GLB loading | Rapier WASM embedded in the same-origin `rapier` JS chunk, `assets/weapons/*` | poisoning requires host compromise | integrity via hosting controls |
 | A12 | localStorage (`game.*`) | non-sensitive (high score, mute) | trivially editable → fake high score | acceptable; never store credentials there |
 | A13 | Bot/AI determinism | seeded RNG | none | none |
 
