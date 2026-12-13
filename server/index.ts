@@ -206,18 +206,28 @@ io.on("connection", (socket: Socket) => {
   socket.emit("message", { type: "connection_status", connected: true, reconnecting: false } as any);
 
   socket.on("message", (msg: unknown) => {
-    const message = msg as { type?: string; [key: string]: unknown };
-    switch (message.type) {
-      case "create_room": handleCreateRoom(socket, message as unknown as C2SCreateRoom); break;
-      case "join_room": handleJoinRoom(socket, message as unknown as C2SJoinRoom); break;
-      case "leave_room": handleLeaveRoom(socket); break;
-      case "set_ready": handleSetReady(socket, message as unknown as C2SSetReady); break;
-      case "set_team": handleSetTeam(socket, message as unknown as C2SSetTeam); break;
-      case "start_match": handleStartMatch(socket); break;
-      case "player_input": handlePlayerInput(socket, message as unknown as C2SPlayerInput); break;
-      case "purchase": handlePurchase(socket, message as unknown as C2SPurchase); break;
-      default:
-        sendToSocket(socket.id, { type: "error", message: "Unknown message type" } as any);
+    // Reject anything that is not a plain object with a string `type` before touching it.
+    if (!msg || typeof msg !== "object" || Array.isArray(msg) || typeof (msg as { type?: unknown }).type !== "string") {
+      sendToSocket(socket.id, { type: "error", message: "Invalid message" } as any);
+      return;
+    }
+    const message = msg as { type: string; [key: string]: unknown };
+    try {
+      switch (message.type) {
+        case "create_room": handleCreateRoom(socket, message as unknown as C2SCreateRoom); break;
+        case "join_room": handleJoinRoom(socket, message as unknown as C2SJoinRoom); break;
+        case "leave_room": handleLeaveRoom(socket); break;
+        case "set_ready": handleSetReady(socket, message as unknown as C2SSetReady); break;
+        case "set_team": handleSetTeam(socket, message as unknown as C2SSetTeam); break;
+        case "start_match": handleStartMatch(socket); break;
+        case "player_input": handlePlayerInput(socket, message as unknown as C2SPlayerInput); break;
+        case "purchase": handlePurchase(socket, message as unknown as C2SPurchase); break;
+        default:
+          sendToSocket(socket.id, { type: "error", message: "Unknown message type" } as any);
+      }
+    } catch (err) {
+      console.error(`[server] handler for "${message.type}" failed:`, err);
+      sendToSocket(socket.id, { type: "error", message: "Invalid message" } as any);
     }
   });
 

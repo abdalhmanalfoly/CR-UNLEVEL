@@ -9,11 +9,39 @@ import * as RAPIER from "@dimforge/rapier3d-compat";
 let world: RAPIER.World | null = null;
 let playerBody: RAPIER.RigidBody | null = null;
 let playerCollider: RAPIER.Collider | null = null;
+/** WASM init runs at most once per page lifetime; every caller awaits the same promise. */
+let wasmReady: Promise<void> | null = null;
+/** Bumped on every dispose so an in-flight init started by an older session can tell it is stale. */
+let generation = 0;
 
-export async function initPhysics(gravity = { x: 0, y: -26, z: 0 }): Promise<void> {
-  if (world) return;
-  await (RAPIER as { init: (opts?: { module_or_path: string }) => Promise<void> }).init({ module_or_path: "/rapier_wasm3d_bg.wasm" });
+export function getPhysicsGeneration(): number {
+  return generation;
+}
+
+function ensureWasm(): Promise<void> {
+  if (!wasmReady) {
+    wasmReady = (RAPIER as unknown as { init: (opts?: { module_or_path: string }) => Promise<void> })
+      .init({ module_or_path: "/rapier_wasm3d_bg.wasm" })
+      .catch((err) => {
+        wasmReady = null; // allow a later retry
+        throw err;
+      });
+  }
+  return wasmReady;
+}
+
+/**
+ * Creates the physics world. Returns false when the session was disposed while the WASM
+ * module was loading (e.g. React StrictMode mount → unmount → mount), so callers must stop.
+ */
+export async function initPhysics(gravity = { x: 0, y: -26, z: 0 }): Promise<boolean> {
+  if (world) return true;
+  const gen = generation;
+  await ensureWasm();
+  if (gen !== generation) return false;
+  if (world) return true;
   world = new RAPIER.World({ x: gravity.x, y: gravity.y, z: gravity.z });
+  return true;
 }
 
 export async function createPlayerCapsuleAsync(
@@ -118,6 +146,31 @@ export function addWallCollider(
   return world.createCollider(desc);
 }
 
+/**
+ * Registers the static arena geometry with Rapier: a ground slab whose top face is y = 0,
+ * one cuboid per map block, and tall invisible perimeter walls so the player can never
+ * leave the playable area even by jumping on top of cover.
+ */
+export function addStaticWorldColliders(
+  blocks: ReadonlyArray<{ x: number; z: number; w: number; d: number; h: number }>,
+  mapHalfX: number,
+  mapHalfZ: number,
+): void {
+  if (!world) return;
+  // Ground: 100 x 100 m slab, 1 m thick, top surface at y = 0.
+  addWallCollider(0, -0.5, 0, 50, 0.5, 50);
+  for (const b of blocks) {
+    addWallCollider(b.x, b.h / 2, b.z, b.w / 2, b.h / 2, b.d / 2);
+  }
+  // Perimeter boundary walls, 10 m tall, just outside the playable rectangle.
+  const t = 0.5;
+  const h = 5;
+  addWallCollider(-mapHalfX - t, h, 0, t, h, mapHalfZ + 2 * t);
+  addWallCollider(mapHalfX + t, h, 0, t, h, mapHalfZ + 2 * t);
+  addWallCollider(0, h, -mapHalfZ - t, mapHalfX + 2 * t, h, t);
+  addWallCollider(0, h, mapHalfZ + t, mapHalfX + 2 * t, h, t);
+}
+
 export function addCapsuleCollider(
   x: number, y: number, z: number,
   radius: number, height: number,
@@ -157,6 +210,10 @@ export function stepPhysics(dt: number): void {
 }
 
 export function disposePhysics(): void {
+  generation++;
+  if (world) {
+    try { world.free(); } catch { /* already freed */ }
+  }
   world = null;
   playerBody = null;
   playerCollider = null;

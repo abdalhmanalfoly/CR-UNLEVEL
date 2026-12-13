@@ -6,14 +6,14 @@ import { AudioSystem } from "./audio";
 import { World } from "./world";
 import { Effects } from "./effects";
 import { EnemyManager, type Enemy, type EnemyCallbacks } from "./enemies";
-import { GAME, WEAPONS, QUALITY, mulberry32, TEAMS, DEFENDER_SPAWNS, type TeamId, type WeaponId } from "./config";
+import { GAME, WEAPONS, QUALITY, mulberry32, TEAMS, DEFENDER_SPAWNS, MAP_BLOCKS, type TeamId, type WeaponId } from "./config";
 import { highScore } from "./storage";
 import { RoundManager, type RoundState } from "./systems/round";
 import { EconomyManager } from "./systems/economy";
 import { TeamManager } from "./systems/team";
 import { WeaponSystem } from "./systems/weapons";
 import { applyDamage, type HitRegion, type DamageConfig } from "./systems/damage";
-import { initPhysics, createPlayerCapsule, createPlayerCapsuleAsync, getPlayerPosition, setPlayerPosition, movePlayer, jumpPlayer, isPlayerGrounded, raycast, stepPhysics, addWallCollider, disposePhysics } from "./systems/collision";
+import { initPhysics, createPlayerCapsule, createPlayerCapsuleAsync, getPlayerPosition, setPlayerPosition, movePlayer, jumpPlayer, isPlayerGrounded, raycast, stepPhysics, addStaticWorldColliders, disposePhysics, getPhysicsGeneration } from "./systems/collision";
 import { BotManager } from "./ai/bot";
 import { networkClient } from "./net/client";
 import type { S2CPlayerInfo } from "@/shared/types";
@@ -188,7 +188,7 @@ class Game {
     };
     window.__gameTest = {
       start: () => this.beginMatch(),
-      busy: () => { this.beginMatch(); this.spawnBotsForRound(); this.updateUI(); },
+      busy: () => { this.beginMatch(); this.updateUI(); },
       target: () => { const bots = this.botManager.getBots(); const e = bots.find((bot) => bot.isAlive); if (e) { this.yaw = 0; this.pitch = -0.15; e.getGroup().position.set(this.playerPos.x, 0, this.playerPos.z - 3); } },
       winRound: () => { for (const b of this.botManager.getBots()) if (b.isAlive) b.takeDamage(999); },
       loseRound: () => { this.grace = 0; this.damagePlayer(999); },
@@ -480,8 +480,22 @@ class Game {
 
   private onRoundStateChanged(state: RoundState): void {
     if (state === "buy") this.openBuy();
-    else if (state === "freeze") this.setMode("playing");
+    else if (state === "freeze") this.prepareRound();
+    else if (state === "active") {
+      // A round with nobody left to fight must not sit idle until the clock runs out.
+      if (this.botManager.getAliveCount() === 0) this.finishRound(true);
+    }
     else if (state === "matchOver") this.endMatch();
+  }
+
+  /** Runs on every entry into "freeze", whether the player pressed Start or the buy timer ran out. */
+  private prepareRound(): void {
+    this.resetPlayerState();
+    this.spawnBotsForRound();
+    this.teamManager.setAlive("attackers", 1);
+    this.teamManager.setAlive("defenders", this.botManager.getAliveCount());
+    this.setMode("playing");
+    this.showBanner(`الجولة ${this.roundManager.roundNumber}`, "ابدأ العملية", `الأعداء المتبقون: ${this.botManager.getAliveCount()}`, 2.0);
   }
 
   private onRoundEnded(winner: TeamId, reason: string): void {
@@ -495,23 +509,16 @@ class Game {
     this.economy.resetMatch();
     this.teamManager.resetMatch();
     this.weaponSystem.resetMatch();
-    this.roundManager.startMatch();
     this.audio.startMusic();
-    this.spawnBotsForRound();
-    this.teamManager.setAlive("attackers", 1);
-    this.teamManager.setAlive("defenders", this.botManager.getAliveCount());
-    this.setMode("playing");
-    this.resetPlayerState();
+    // Round 1 starts with the default loadout: go straight from "buy" into the short freeze,
+    // so the RoundManager reaches "active" a few seconds later instead of idling in "buy".
+    this.roundManager.startMatch();
+    this.roundManager.startRound();
   }
 
   private beginRound(): void {
+    // startRound() moves the RoundManager into "freeze"; prepareRound() does the rest.
     this.roundManager.startRound();
-    this.resetPlayerState();
-    this.spawnBotsForRound();
-    this.teamManager.setAlive("attackers", 1);
-    this.teamManager.setAlive("defenders", this.botManager.getAliveCount());
-    this.setMode("playing");
-    this.showBanner(`الجولة ${this.roundManager.roundNumber}`, "ابدأ العملية", `الأعداء المتبقون: ${this.botManager.getAliveCount()}`, 2.0);
   }
 
   private spawnBotsForRound(): void {
@@ -1057,8 +1064,13 @@ export async function startGame(canvas: HTMLCanvasElement, multiplayer?: { serve
   stopGame();
   window.__GAME_READY__ = false;
   window.__ASSETS_READY__ = false;
-  activeGame = new Game(canvas, multiplayer);
-  await initPhysics({ x: 0, y: -GAME.GRAVITY, z: 0 });
+  const game = new Game(canvas, multiplayer);
+  activeGame = game;
+  const gen = getPhysicsGeneration();
+  const ready = await initPhysics({ x: 0, y: -GAME.GRAVITY, z: 0 });
+  // A stopGame()/startGame() happened while WASM was loading: this session is stale.
+  if (!ready || activeGame !== game || gen !== getPhysicsGeneration()) return;
+  addStaticWorldColliders(MAP_BLOCKS, GAME.MAP_X, GAME.MAP_Z);
   await createPlayerCapsuleAsync({ x: 0, y: GAME.PLAYER_HEIGHT, z: 13.5 }, GAME.PLAYER_RADIUS, GAME.PLAYER_HEIGHT);
 }
 export function stopGame(): void { activeGame?.dispose(); activeGame = null; }
